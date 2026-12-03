@@ -9,10 +9,10 @@ from urllib.parse import quote
 from email.utils import parsedate_to_datetime
 from datetime import datetime, timedelta, time
 from zoneinfo import ZoneInfo
-from sklearn.ensemble import RandomForestRegressor
+from sklearn.ensemble import HistGradientBoostingRegressor
 from sklearn.metrics import mean_absolute_error
 
-st.set_page_config(page_title="국내주식 장 마감 & 실시간 뉴스 예측기", layout="centered")
+st.set_page_config(page_title="국내주식 AI 정밀 장 마감 예측기", layout="centered")
 KST = ZoneInfo('Asia/Seoul')
 
 POS_WORDS = [
@@ -39,8 +39,21 @@ def load_krx_list():
             "한미반도체 (042700)": "042700"
         }
 
+@st.cache_data(ttl=1800)
+def load_macro_features():
+    """미국 반도체 ETF(SOXX), 나스닥(QQQ), 원/달러 환율(USD/KRW) 수익률 수집 (30분 캐시)"""
+    symbols = {'SOXX': 'SOXX_Ret', 'QQQ': 'QQQ_Ret', 'USD/KRW': 'FX_Ret'}
+    macro_df = pd.DataFrame()
+    for sym, col_name in symbols.items():
+        try:
+            m = fdr.DataReader(sym, '2023-01-01')[['Close']].copy()
+            m[col_name] = m['Close'].pct_change(1)
+            macro_df = macro_df.join(m[[col_name]], how='outer') if not macro_df.empty else m[[col_name]]
+        except Exception:
+            continue
+    return macro_df.sort_index()
+
 def fetch_realtime_news(stock_name, limit=8):
-    """구글 뉴스 RSS로 종목 관련 실시간 뉴스 수집 및 호재/악재 점수 산출"""
     query = quote(f"{stock_name} 주가 OR {stock_name} 실적")
     rss_url = f"https://news.google.com/rss/search?q={query}&hl=ko&gl=KR&ceid=KR:ko"
     articles = []
@@ -71,20 +84,8 @@ def fetch_realtime_news(stock_name, limit=8):
                 pos_hits += p_cnt
                 neg_hits += n_cnt
 
-                if p_cnt > n_cnt:
-                    tag = "호재"
-                elif n_cnt > p_cnt:
-                    tag = "악재"
-                else:
-                    tag = "중립"
-
-                articles.append({
-                    'title': title,
-                    'press': press,
-                    'time': time_str,
-                    'link': link,
-                    'tag': tag
-                })
+                tag = "호재" if p_cnt > n_cnt else ("악재" if n_cnt > p_cnt else "중립")
+                articles.append({'title': title, 'press': press, 'time': time_str, 'link': link, 'tag': tag})
     except Exception:
         pass
 
@@ -117,9 +118,8 @@ def get_realtime_stock(code, fallback_row=None):
                 high_p = parse_price_num(data.get('highPrice'), now_p) or now_p
                 low_p = parse_price_num(data.get('lowPrice'), now_p) or now_p
                 vol = parse_price_num(data.get('accumulatedTradingVolume'), 0)
-                name = data.get('stockName', code)
                 return {
-                    'Name': name,
+                    'Name': data.get('stockName', code),
                     'Open': open_p,
                     'High': max(high_p, now_p),
                     'Low': min(low_p, now_p) if low_p > 0 else now_p,
@@ -177,7 +177,7 @@ def round_krx_tick(price):
         return int(round(price / 5.0) * 5)
     return int(round(price))
 
-st.title("국내주식 장 마감 & 실시간 뉴스 예측기")
+st.title("국내주식 AI 정밀 장 마감 예측기")
 
 stock_map = load_krx_list()
 labels = list(stock_map.keys())
@@ -194,12 +194,12 @@ use_news_weight = st.checkbox("실시간 뉴스 호재/악재 점수 예측가�
 ticker = custom_code.strip() if len(custom_code.strip()) == 6 and custom_code.strip().isdigit() else stock_map[selected_label]
 selected_name_hint = selected_label.split(" (")[0] if not custom_code.strip() else ticker
 
-st.button("실시간 시세 · 뉴스 반영 & 마감가 재계산", type="primary", use_container_width=True)
+st.button("실시간 시세 · 미국지수 · 뉴스 반영 재계산", type="primary", use_container_width=True)
 
 now_kst = datetime.now(KST)
 target_date, is_intraday, progress = get_target_closing_session(now_kst)
 
-with st.spinner("실시간 주가 데이터와 최신 뉴스를 분석 중입니다..."):
+with st.spinner("국내 시세 · 미국 반도체/환율 · 최신 뉴스 통합 분석 중..."):
     df = fdr.DataReader(ticker, '2023-01-01')[['Open', 'High', 'Low', 'Close', 'Volume']].copy()
     df = df[df['Close'] > 0].copy()
 
@@ -213,8 +213,6 @@ with st.spinner("실시간 주가 데이터와 최신 뉴스를 분석 중입니
 
     rt = get_realtime_stock(ticker, fallback_row=df.iloc[-1])
     stock_title = rt['Name'] if rt['Name'] != ticker else selected_name_hint
-
-    # 실시간 뉴스 수집 및 감성 점수 계산
     articles, news_score, pos_cnt, neg_cnt = fetch_realtime_news(stock_title, limit=8)
 
     today_ts = pd.Timestamp(now_kst.strftime('%Y-%m-%d'))
@@ -222,54 +220,110 @@ with st.spinner("실시간 주가 데이터와 최신 뉴스를 분석 중입니
         df.loc[today_ts] = [rt['Open'], rt['High'], rt['Low'], rt['Close'], rt['Volume']]
     df = df.sort_index()
 
-    df['MA5'] = df['Close'].rolling(5).mean()
-    df['MA20'] = df['Close'].rolling(20).mean()
-    df['MA60'] = df['Close'].rolling(60).mean()
+    # 1. 가격대 무관 정규화·변동성 지표 생성 (절대가격 배제)
+    ma5 = df['Close'].rolling(5).mean()
+    ma20 = df['Close'].rolling(20).mean()
+    ma60 = df['Close'].rolling(60).mean()
+    std20 = df['Close'].rolling(20).std()
+
+    df['Disp_5'] = (df['Close'] / ma5) - 1.0
+    df['Disp_20'] = (df['Close'] / ma20) - 1.0
+    df['Disp_60'] = (df['Close'] / ma60) - 1.0
+    df['BB_Pos'] = (df['Close'] - ma20) / (2.0 * std20 + 1e-8)
+
+    # RSI(14)
+    delta = df['Close'].diff()
+    gain = delta.clip(lower=0).rolling(14).mean()
+    loss = (-delta.clip(upper=0)).rolling(14).mean().replace(0, np.nan)
+    df['RSI_14'] = 100.0 - (100.0 / (1.0 + gain / loss))
+
+    # ATR(14) 비율 (장중 고가/저가 범위 오차 축소 핵심 피처)
+    tr = np.maximum(
+        df['High'] - df['Low'],
+        np.maximum(abs(df['High'] - df['Close'].shift(1)), abs(df['Low'] - df['Close'].shift(1)))
+    )
+    df['ATR_Ratio'] = tr.rolling(14).mean() / df['Close']
+
     df['Return_1d'] = df['Close'].pct_change(1)
+    df['Return_3d'] = df['Close'].pct_change(3)
     df['Return_5d'] = df['Close'].pct_change(5)
-    df['Vol_Change'] = df['Volume'].pct_change(1)
+    df['Vol_Ratio'] = df['Volume'] / (df['Volume'].rolling(20).mean() + 1.0)
     df['HL_Ratio'] = (df['High'] - df['Low']) / df['Close']
     df['Body_Ratio'] = (df['Close'] - df['Open']) / df['Open']
+    df['Upper_Shadow'] = (df['High'] - np.maximum(df['Open'], df['Close'])) / df['Close']
+    df['Lower_Shadow'] = (np.minimum(df['Open'], df['Close']) - df['Low']) / df['Close']
+    df['DayOfWeek'] = df.index.dayofweek
 
+    # 2. 미국 반도체(SOXX)·나스닥(QQQ)·환율(USD/KRW) 병합 (데이터 누수 차단)
+    macro_df = load_macro_features()
+    macro_cols = ['SOXX_Ret', 'QQQ_Ret', 'FX_Ret']
+    for col in macro_cols:
+        if col in macro_df.columns:
+            # 해당 한국 거래일(d) 밤사이 열린 미국장(d) 수익률을 전일 종가 대비 익일 예측에 매핑
+            df[col] = macro_df[col].reindex(df.index).ffill().fillna(0.0)
+        else:
+            df[col] = 0.0
+
+    # 타깃 수익률
     df['T_Open'] = (df['Open'].shift(-1) - df['Close']) / df['Close']
     df['T_High'] = (df['High'].shift(-1) - df['Close']) / df['Close']
     df['T_Low'] = (df['Low'].shift(-1) - df['Close']) / df['Close']
     df['T_Close'] = (df['Close'].shift(-1) - df['Close']) / df['Close']
     df = df.replace([np.inf, -np.inf], np.nan)
 
-    features = ['Open', 'High', 'Low', 'Close', 'Volume', 'MA5', 'MA20', 'MA60',
-                'Return_1d', 'Return_5d', 'Vol_Change', 'HL_Ratio', 'Body_Ratio']
+    features = [
+        'Disp_5', 'Disp_20', 'Disp_60', 'BB_Pos', 'RSI_14', 'ATR_Ratio',
+        'Return_1d', 'Return_3d', 'Return_5d', 'Vol_Ratio',
+        'HL_Ratio', 'Body_Ratio', 'Upper_Shadow', 'Lower_Shadow', 'DayOfWeek',
+        'SOXX_Ret', 'QQQ_Ret', 'FX_Ret'
+    ]
 
     if is_intraday and len(df) >= 2:
-        base_row = df[features].iloc[[-2]].fillna(0)
+        base_row = df[features].iloc[[-2]].fillna(0).copy()
+        # 장중에는 밤사이 마감된 최신 미국장 수익률 반영
+        for col in macro_cols:
+            if col in macro_df.columns and not macro_df[col].dropna().empty:
+                base_row[col] = float(macro_df[col].dropna().iloc[-1])
         base_close = float(df['Close'].iloc[-2])
         train_df = df.iloc[:-2].dropna(subset=features + ['T_Open', 'T_High', 'T_Low', 'T_Close'])
     else:
-        base_row = df[features].iloc[[-1]].fillna(0)
+        base_row = df[features].iloc[[-1]].fillna(0).copy()
+        for col in macro_cols:
+            if col in macro_df.columns and not macro_df[col].dropna().empty:
+                base_row[col] = float(macro_df[col].dropna().iloc[-1])
         base_close = float(df['Close'].iloc[-1])
         train_df = df.iloc[:-1].dropna(subset=features + ['T_Open', 'T_High', 'T_Low', 'T_Close'])
 
     X = train_df[features]
+    # 최신 데이터일수록 높은 가중치 부여 (0.4 -> 1.6)
+    sample_weights = np.linspace(0.4, 1.6, len(X))
+
     split = int(len(X) * 0.85)
-    val_m = RandomForestRegressor(n_estimators=200, max_depth=8, random_state=42)
-    val_m.fit(X.iloc[:split], train_df['T_Close'].iloc[:split])
+    val_m = HistGradientBoostingRegressor(loss='absolute_error', max_depth=5, learning_rate=0.04, max_iter=200, random_state=42)
+    val_m.fit(X.iloc[:split], train_df['T_Close'].iloc[:split], sample_weight=sample_weights[:split])
     mae_pct = mean_absolute_error(train_df['T_Close'].iloc[split:], val_m.predict(X.iloc[split:])) * 100
 
-    preds = {}
-    for col in ['T_Open', 'T_High', 'T_Low', 'T_Close']:
-        m = RandomForestRegressor(n_estimators=200, max_depth=8, random_state=42)
-        m.fit(X, train_df[col])
-        preds[col] = float(m.predict(base_row)[0])
+    # 시가/종가는 MAE 최소화(absolute_error), 고가/저가 범위는 분위수 회귀(quantile) 적용
+    model_configs = {
+        'T_Open': HistGradientBoostingRegressor(loss='absolute_error', max_depth=5, learning_rate=0.04, max_iter=200, random_state=42),
+        'T_Close': HistGradientBoostingRegressor(loss='absolute_error', max_depth=5, learning_rate=0.04, max_iter=200, random_state=42),
+        'T_High': HistGradientBoostingRegressor(loss='quantile', quantile=0.82, max_depth=5, learning_rate=0.04, max_iter=200, random_state=42),
+        'T_Low': HistGradientBoostingRegressor(loss='quantile', quantile=0.18, max_depth=5, learning_rate=0.04, max_iter=200, random_state=42),
+    }
 
-    # 뉴스 심리 보정치 적용 (체크 시 최대 ±1.2% 반영)
+    preds = {}
+    for col, model in model_configs.items():
+        model.fit(X, train_df[col], sample_weight=sample_weights)
+        preds[col] = float(model.predict(base_row)[0])
+
     news_adj = (news_score * 0.012) if use_news_weight else 0.0
 
     if is_intraday:
         pred_open = rt['Open']
         rem_ret = (preds['T_Close'] + news_adj) * (1.0 - progress)
         pred_close = round_krx_tick(rt['Close'] * (1.0 + rem_ret))
-        pred_high = max(rt['High'], round_krx_tick(base_close * (1.0 + preds['T_High'] + max(0, news_adj))))
-        pred_low = min(rt['Low'], round_krx_tick(base_close * (1.0 + preds['T_Low'] + min(0, news_adj))))
+        pred_high = max(rt['High'], pred_open, pred_close, round_krx_tick(base_close * (1.0 + preds['T_High'] + max(0, news_adj))))
+        pred_low = min(rt['Low'], pred_open, pred_close, round_krx_tick(base_close * (1.0 + preds['T_Low'] + min(0, news_adj))))
     else:
         pred_open = round_krx_tick(base_close * (1.0 + preds['T_Open'] + news_adj * 0.5))
         pred_close = round_krx_tick(base_close * (1.0 + preds['T_Close'] + news_adj))
@@ -295,12 +349,17 @@ total_ret_pct = ((pred_close - base_close) / base_close) * 100
 target_str = target_date.strftime('%Y-%m-%d')
 
 st.subheader(f"[{stock_title} ({ticker})] 목표: {target_str} 15:30 장 마감")
-st.caption(f"조회 시각: {now_kst.strftime('%Y-%m-%d %H:%M:%S')} KST ({rt['source']})")
+st.caption(
+    f"조회: {now_kst.strftime('%Y-%m-%d %H:%M:%S')} KST ({rt['source']}) | "
+    f"반영된 해외지표: SOXX {float(base_row['SOXX_Ret'].iloc[0])*100:+.2f}%, "
+    f"QQQ {float(base_row['QQQ_Ret'].iloc[0])*100:+.2f}%, "
+    f"환율 {float(base_row['FX_Ret'].iloc[0])*100:+.2f}%"
+)
 
 c1, c2, c3, c4 = st.columns(4)
 c1.metric("기준 종가 / 현재가", f"{rt['Close']:,}원", f"기준 {int(base_close):,}원")
 c2.metric("15:30 마감 예측가", f"{pred_close:,}원", f"{total_ret_pct:+.2f}%")
-c3.metric("예상 변동 범위", f"{pred_low:,}~{pred_high:,}", f"오차 ±{mae_pct:.2f}%")
+c3.metric("신뢰 변동 범위", f"{pred_low:,}~{pred_high:,}", f"검증 오차 ±{mae_pct:.2f}%")
 news_label = "호재 우세" if news_score > 0.1 else ("악재 우세" if news_score < -0.1 else "중립")
 c4.metric("실시간 뉴스 심리", news_label, f"호재 {pos_cnt} / 악재 {neg_cnt}")
 
