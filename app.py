@@ -76,6 +76,31 @@ def load_us_list():
         pass
     return base_us
 
+@st.cache_data(ttl=300)
+def get_realtime_usdkrw():
+    """실시간 원/달러 환율 조회 (5분 캐시)"""
+    headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'}
+    try:
+        url = "https://query1.finance.yahoo.com/v8/finance/chart/KRW=X?interval=1d&range=2d"
+        res = requests.get(url, headers=headers, timeout=4)
+        if res.status_code == 200:
+            result = res.json().get('chart', {}).get('result')
+            if result:
+                rate = float(result[0].get('meta', {}).get('regularMarketPrice') or 0)
+                if rate > 500:
+                    return rate
+    except Exception:
+        pass
+
+    try:
+        start_d = (datetime.now() - timedelta(days=10)).strftime('%Y-%m-%d')
+        df_fx = fdr.DataReader('USD/KRW', start_d)
+        if not df_fx.empty:
+            return float(df_fx['Close'].iloc[-1])
+    except Exception:
+        pass
+    return 1321.5
+
 @st.cache_data(ttl=1800)
 def load_macro_features(is_us=False):
     symbols = (
@@ -254,10 +279,14 @@ def round_price(price, is_us):
         return int(round(price / 5.0) * 5)
     return int(round(price))
 
-def fmt_price(price, is_us):
-    if is_us:
-        return f"${price:,.2f}" if price >= 1.0 else f"${price:,.4f}"
-    return f"{int(price):,}원"
+def fmt_price(price, is_us, usdkrw=None):
+    if not is_us:
+        return f"{int(price):,}원"
+    usd_str = f"${price:,.2f}" if price >= 1.0 else f"${price:,.4f}"
+    if usdkrw and usdkrw > 0:
+        krw_val = int(round(price * usdkrw, -1))
+        return f"{usd_str} ({krw_val:,}원)"
+    return usd_str
 
 @st.cache_resource(ttl=3600)
 def build_cached_models(ticker, is_us, session_key, is_post_close_weekday, today_str):
@@ -322,7 +351,6 @@ def build_cached_models(ticker, is_us, session_key, is_post_close_weekday, today
 
     for col in macro_cols:
         if col in macro_df.columns:
-            # 미국장은 동일 날짜(d)의 거시지표가 장중/직전 데이터 누수를 일으키지 않도록 1일 시프트
             s = macro_df[col].shift(1) if is_us else macro_df[col]
             df[col] = s.reindex(df.index).ffill().fillna(0.0)
         else:
@@ -399,6 +427,7 @@ if not is_us:
         custom_code = st.text_input("코드 직접입력", placeholder="예: 005930", max_chars=6).strip()
     ticker = custom_code if (len(custom_code) == 6 and custom_code.isdigit()) else stock_map[selected_label]
     selected_name_hint = selected_label.split(" (")[0] if not custom_code else ticker
+    show_krw = False
 else:
     stock_map = load_us_list()
     labels = list(stock_map.keys())
@@ -409,6 +438,7 @@ else:
         custom_code = st.text_input("티커 직접입력", placeholder="예: NVDA", max_chars=10).strip().upper()
     ticker = custom_code if custom_code else stock_map[selected_label]
     selected_name_hint = selected_label.split(" (")[0] if not custom_code else ticker
+    show_krw = st.checkbox("달러($)를 한국돈(원)으로 자동 환산 표시", value=True)
 
 use_news_weight = st.checkbox("실시간 뉴스 호재/악재 점수 반영 (최대 ±1.2% 보정)", value=True)
 st.button("실시간 현재가 즉시 반영", type="primary", use_container_width=True)
@@ -422,6 +452,7 @@ if result is None:
     st.stop()
 
 preds, base_close, mae_pct, macro_summary = result
+usdkrw_rate = get_realtime_usdkrw() if (is_us and show_krw) else None
 
 rt = get_realtime_us(ticker, fallback_close=base_close) if is_us else get_realtime_krx(ticker, fallback_close=base_close)
 stock_title = rt['Name'] if rt['Name'] != ticker else selected_name_hint
@@ -468,18 +499,26 @@ for s, w in zip(slots, weights):
     p = round_price(start_p + (pred_close - start_p) * adj_w, is_us)
     valid_short_labels.append(s.split()[0])
     valid_prices.append(p)
-    rows.append({"시간대": s, "예상 주가": fmt_price(p, is_us), "기준가 대비": f"{((p - base_close)/base_close)*100:+.2f}%"})
+    rows.append({"시간대": s, "예상 주가": fmt_price(p, is_us, usdkrw_rate), "기준가 대비": f"{((p - base_close)/base_close)*100:+.2f}%"})
 
 total_ret_pct = ((pred_close - base_close) / base_close) * 100
 now_kst_str = datetime.now(KST).strftime('%Y-%m-%d %H:%M:%S')
+fx_caption = f" | 적용 환율: 1달러 = {usdkrw_rate:,.2f}원" if usdkrw_rate else ""
 
 st.subheader(f"[{stock_title} ({ticker})] 목표: {close_label}")
-st.caption(f"조회: {now_kst_str} KST ({rt['source']}) | {macro_summary}")
+st.caption(f"조회: {now_kst_str} KST ({rt['source']}){fx_caption} | {macro_summary}")
 
 c1, c2, c3, c4 = st.columns(4)
-c1.metric("기준 종가 / 현재가", fmt_price(rt['Close'], is_us), f"기준 {fmt_price(base_close, is_us)}")
-c2.metric("장 마감 예측가", fmt_price(pred_close, is_us), f"{total_ret_pct:+.2f}%")
-c3.metric("신뢰 변동 범위", f"{fmt_price(pred_low, is_us)}~{fmt_price(pred_high, is_us)}", f"검증 오차 ±{mae_pct:.2f}%")
+c1.metric("기준 종가 / 현재가", fmt_price(rt['Close'], is_us, usdkrw_rate), f"기준 {fmt_price(base_close, is_us)}")
+c2.metric("장 마감 예측가", fmt_price(pred_close, is_us, usdkrw_rate), f"{total_ret_pct:+.2f}%")
+
+if usdkrw_rate:
+    low_krw = int(round(pred_low * usdkrw_rate, -1))
+    high_krw = int(round(pred_high * usdkrw_rate, -1))
+    c3.metric("신뢰 변동 범위", f"{fmt_price(pred_low, True)}~{fmt_price(pred_high, True)}", f"{low_krw:,}~{high_krw:,}원 (±{mae_pct:.2f}%)")
+else:
+    c3.metric("신뢰 변동 범위", f"{fmt_price(pred_low, is_us)}~{fmt_price(pred_high, is_us)}", f"검증 오차 ±{mae_pct:.2f}%")
+
 news_label = "호재 우세" if news_score > 0.1 else ("악재 우세" if news_score < -0.1 else "중립")
 c4.metric("실시간 뉴스 심리", news_label, f"호재 {pos_cnt} / 악재 {neg_cnt}")
 
