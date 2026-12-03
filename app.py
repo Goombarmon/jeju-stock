@@ -22,14 +22,14 @@ POS_WORDS = [
     '흑자', '성장', '돌파', '강세', '기대', '상향', '수혜', '개발', '양산', '특허', '상한가',
     '계약', '승인', '협력', '파트너십', '호조', '반등', '매수', '확대',
     'surge', 'beat', 'record', 'rally', 'upgrade', 'growth', 'partnership', 'bullish',
-    'soar', 'jump', 'gain', 'deal', 'contract', 'launch', 'approve', 'buy'
+    'soar', 'jump', 'gain', 'deal', 'contract', 'launch', 'approve', 'buy', 'quantum', 'win'
 ]
 NEG_WORDS = [
     '적자', '하락', '급락', '약세', '우려', '유상증자', '전환사채', '피크아웃',
     '둔화', '축소', '하향', '소송', '제재', '이탈', '손실', '부진', '매도', '하한가',
     '적자전환', '감소', '악화', '취소', '지연', '조사', '과징금',
     'drop', 'miss', 'plunge', 'downgrade', 'lawsuit', 'offering', 'bearish', 'slump',
-    'fall', 'decline', 'cut', 'loss', 'warn', 'delay', 'investigation', 'sell'
+    'fall', 'decline', 'cut', 'loss', 'warn', 'delay', 'investigation', 'sell', 'dilution'
 ]
 
 @st.cache_data(ttl=86400)
@@ -169,91 +169,122 @@ def classify_headline(title):
     tag = "호재" if p_cnt > n_cnt else ("악재" if n_cnt > p_cnt else "중립")
     return tag, p_cnt, n_cnt
 
+def _parse_naver_news_payload(data, default_press='네이버증권', world_code=None):
+    extracted = []
+    if isinstance(data, list):
+        clusters = data
+    elif isinstance(data, dict):
+        clusters = data.get('items') or data.get('datas') or data.get('result') or []
+        if isinstance(clusters, dict):
+            clusters = clusters.get('items') or clusters.get('newsList') or []
+    else:
+        clusters = []
+
+    for group in clusters:
+        if not isinstance(group, dict):
+            continue
+        sub_items = group.get('items') if isinstance(group.get('items'), list) else [group]
+        for it in sub_items:
+            if not isinstance(it, dict):
+                continue
+            title = str(it.get('title') or it.get('tit') or '').strip()
+            oid = str(it.get('officeId') or it.get('oid') or '')
+            aid = str(it.get('articleId') or it.get('aid') or '')
+            press = str(it.get('officeName') or it.get('ohnm') or default_press)
+            dt_raw = str(it.get('datetime') or it.get('dt') or '')
+            if len(dt_raw) >= 12 and dt_raw[:12].isdigit():
+                time_str = f"{dt_raw[4:6]}-{dt_raw[6:8]} {dt_raw[8:10]}:{dt_raw[10:12]}"
+            else:
+                time_str = ''
+
+            link = str(it.get('link') or it.get('url') or '').strip()
+            if not link and oid and aid:
+                if world_code:
+                    link = f"https://m.stock.naver.com/worldstock/stock/{world_code}/news/{oid}/{aid}"
+                else:
+                    link = f"https://n.news.naver.com/mnews/article/{oid}/{aid}"
+            if title and link:
+                extracted.append({'title': title, 'press': press, 'time': time_str, 'link': link})
+    return extracted
+
 def fetch_realtime_news(ticker, stock_name, is_us=False, limit=8):
-    headers = {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+    naver_headers = {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
         'Referer': 'https://m.stock.naver.com/'
+    }
+    web_headers = {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        'Accept': 'application/json, text/plain, */*',
+        'Accept-Language': 'en-US,en;q=0.9,ko;q=0.8'
     }
     raw_items = []
 
     if not is_us:
+        # 1. 국내주식: 네이버 종목 전용 뉴스 API
         try:
             url = f"https://m.stock.naver.com/api/news/stock/{ticker}?pageSize={limit}&page=1"
-            res = requests.get(url, headers=headers, timeout=5)
+            res = requests.get(url, headers=naver_headers, timeout=5)
             if res.status_code == 200:
-                data = res.json()
-                clusters = data if isinstance(data, list) else data.get('items', [])
-                for group in clusters:
-                    items = group.get('items', [group]) if isinstance(group, dict) else []
-                    for it in items:
-                        title = str(it.get('title') or it.get('tit') or '').strip()
-                        oid = str(it.get('officeId') or it.get('oid') or '')
-                        aid = str(it.get('articleId') or it.get('aid') or '')
-                        press = str(it.get('officeName') or it.get('ohnm') or '언론사')
-                        dt_raw = str(it.get('datetime') or it.get('dt') or '')
-                        if len(dt_raw) >= 12:
-                            time_str = f"{dt_raw[4:6]}-{dt_raw[6:8]} {dt_raw[8:10]}:{dt_raw[10:12]}"
-                        else:
-                            time_str = ''
-                        link = f"https://n.news.naver.com/mnews/article/{oid}/{aid}" if (oid and aid) else str(it.get('link') or '')
-                        if title and link:
-                            raw_items.append({'title': title, 'press': press, 'time': time_str, 'link': link})
+                raw_items.extend(_parse_naver_news_payload(res.json(), default_press='네이버증권'))
         except Exception:
             pass
     else:
+        # 1. 미국주식 1순위: 네이버 해외주식 뉴스 API (한글 번역/국내 속보)
         naver_code = resolve_naver_us_code(ticker)
-        for code in dict.fromkeys([naver_code, f"{ticker}.O", f"{ticker}.N", ticker]):
+        for code in dict.fromkeys([naver_code, f"{ticker}.O", f"{ticker}.N"]):
             if len(raw_items) >= limit:
                 break
-            try:
-                url = f"https://api.stock.naver.com/news/worldstock/stock/{code}?pageSize={limit}&page=1"
-                res = requests.get(url, headers=headers, timeout=5)
-                if res.status_code == 200:
-                    data = res.json()
-                    clusters = data if isinstance(data, list) else data.get('items', [])
-                    for group in clusters:
-                        items = group.get('items', [group]) if isinstance(group, dict) else []
-                        for it in items:
-                            title = str(it.get('title') or it.get('tit') or '').strip()
-                            oid = str(it.get('officeId') or it.get('oid') or '')
-                            aid = str(it.get('articleId') or it.get('aid') or '')
-                            press = str(it.get('officeName') or it.get('ohnm') or '네이버해외')
-                            dt_raw = str(it.get('datetime') or it.get('dt') or '')
-                            if len(dt_raw) >= 12:
-                                time_str = f"{dt_raw[4:6]}-{dt_raw[6:8]} {dt_raw[8:10]}:{dt_raw[10:12]}"
-                            else:
-                                time_str = ''
-                            link = f"https://n.news.naver.com/mnews/article/{oid}/{aid}" if (oid and aid) else str(it.get('link') or '')
-                            if title and link:
-                                raw_items.append({'title': title, 'press': press, 'time': time_str, 'link': link})
-            except Exception:
-                continue
+            for api_url in [
+                f"https://m.stock.naver.com/front-api/news/worldStock/list?reutersCode={code}&pageSize={limit}&page=1",
+                f"https://api.stock.naver.com/news/integration/{code}"
+            ]:
+                try:
+                    res = requests.get(api_url, headers=naver_headers, timeout=4)
+                    if res.status_code == 200:
+                        parsed = _parse_naver_news_payload(res.json(), default_press='네이버해외', world_code=code)
+                        if parsed:
+                            raw_items.extend(parsed)
+                            break
+                except Exception:
+                    continue
 
+        # 2. 미국주식 2순위: Yahoo Finance 공식 Search JSON API (RSS 대체, 전 종목 영문 속보)
         if len(raw_items) < limit:
-            try:
-                y_rss = f"https://feeds.finance.yahoo.com/rss/2.0/headline?s={quote(ticker)}&region=US&lang=en-US"
-                res = requests.get(y_rss, headers={'User-Agent': 'Mozilla/5.0'}, timeout=5)
-                if res.status_code == 200:
-                    root = ET.fromstring(res.content)
-                    for item in root.findall('.//item')[:limit]:
-                        title = item.findtext('title', '').strip()
-                        link = item.findtext('link', '').strip()
-                        pub_raw = item.findtext('pubDate', '').strip()
-                        try:
-                            time_str = parsedate_to_datetime(pub_raw).astimezone(KST).strftime('%m-%d %H:%M')
-                        except Exception:
-                            time_str = ''
-                        if title and link:
-                            raw_items.append({'title': title, 'press': 'Yahoo Finance', 'time': time_str, 'link': link})
-            except Exception:
-                pass
+            clean_company = stock_name.replace('Corp.', '').replace('Corp', '').replace('Inc.', '').replace('Inc', '').strip()
+            search_queries = list(dict.fromkeys([q for q in [ticker, clean_company] if q]))
+            for q_term in search_queries:
+                if len(raw_items) >= limit:
+                    break
+                for host in ['query2.finance.yahoo.com', 'query1.finance.yahoo.com']:
+                    try:
+                        y_url = f"https://{host}/v1/finance/search"
+                        params = {'q': q_term, 'quotesCount': 1, 'newsCount': limit}
+                        res = requests.get(y_url, params=params, headers=web_headers, timeout=5)
+                        if res.status_code == 200:
+                            news_list = res.json().get('news', [])
+                            for n in news_list:
+                                title = str(n.get('title') or '').strip()
+                                link = str(n.get('link') or '').strip()
+                                press = str(n.get('publisher') or 'Yahoo Finance').strip()
+                                pub_ts = n.get('providerPublishTime')
+                                try:
+                                    time_str = datetime.fromtimestamp(int(pub_ts), tz=KST).strftime('%m-%d %H:%M') if pub_ts else ''
+                                except Exception:
+                                    time_str = ''
+                                if title and link:
+                                    raw_items.append({'title': title, 'press': press, 'time': time_str, 'link': link})
+                            if news_list:
+                                break
+                    except Exception:
+                        continue
 
+    # 3. 공통 보조 백업: Google News RSS
     if len(raw_items) < 3:
         try:
             q_str = f"{ticker} stock" if is_us else f"{stock_name} 주가"
             hl_param = "hl=en-US&gl=US&ceid=US:en" if is_us else "hl=ko&gl=KR&ceid=KR:ko"
             rss_url = f"https://news.google.com/rss/search?q={quote(q_str)}&{hl_param}"
-            res = requests.get(rss_url, headers={'User-Agent': 'Mozilla/5.0'}, timeout=5)
+            res = requests.get(rss_url, headers=web_headers, timeout=5)
             if res.status_code == 200:
                 root = ET.fromstring(res.content)
                 for item in root.findall('.//item')[:limit]:
