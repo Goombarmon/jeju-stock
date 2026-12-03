@@ -258,11 +258,11 @@ def build_cached_models(ticker, session_key, is_post_close_weekday, today_str):
     val_m.fit(X.iloc[:split], train_df['T_Close'].iloc[:split], sample_weight=sample_weights[:split])
     mae_pct = mean_absolute_error(train_df['T_Close'].iloc[split:], val_m.predict(X.iloc[split:])) * 100
 
-    model_configs = {
-        'T_Open': HistGradientBoostingRegressor(loss='absolute_error', max_depth=5, learning_rate=0.05, max_iter=100, random_state=42),
-        'T_Close': HistGradientBoostingRegressor(loss='absolute_error', max_depth=5, learning_rate=0.05, max_iter=100, random_state=42),
-        'T_High': HistGradientBoostingRegressor(loss='quantile', quantile=0.82, max_depth=5, learning_rate=0.05, max_iter=100, random_state=42),
-        'T_Low': HistGradientBoostingRegressor(loss='quantile', quantile=0.18, max_depth=5, learning_rate=0.05, max_iter=100, random_state=42),
+   model_configs = {
+        'T_Open': HistGradientBoostingRegressor(loss='absolute_error', max_depth=5, learning_rate=0.04, max_iter=200, early_stopping=True, random_state=42),
+        'T_Close': HistGradientBoostingRegressor(loss='absolute_error', max_depth=5, learning_rate=0.04, max_iter=200, early_stopping=True, random_state=42),
+        'T_High': HistGradientBoostingRegressor(loss='quantile', quantile=0.82, max_depth=5, learning_rate=0.04, max_iter=200, early_stopping=True, random_state=42),
+        'T_Low': HistGradientBoostingRegressor(loss='quantile', quantile=0.18, max_depth=5, learning_rate=0.04, max_iter=200, early_stopping=True, random_state=42),
     }
 
     preds = {}
