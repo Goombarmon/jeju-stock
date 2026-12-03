@@ -260,7 +260,7 @@ def fetch_realtime_news(ticker, stock_name, is_us=False, limit=8):
                     raw_title = item.findtext('title', '').strip()
                     link = item.findtext('link', '').strip()
                     pub_raw = item.findtext('pubDate', '').strip()
-                    title, press = raw_title.rsplit(' - ', 1) if ' - ', 1 in raw_title else (raw_title, 'Google News')
+                    title, press = raw_title.rsplit(' - ', 1) if ' - ' in raw_title else (raw_title, 'Google News')
                     try:
                         time_str = parsedate_to_datetime(pub_raw).astimezone(KST).strftime('%m-%d %H:%M')
                     except Exception:
@@ -352,7 +352,6 @@ def get_realtime_us(ticker, fallback_close=0.0):
 
                 if over_p > 0 and over_status in ('PRE', 'AFTER', 'OPEN'):
                     now_p = over_p
-                    # 미국 동부시간 04:00~09:30 사이는 무조건 프리마켓으로 표기
                     if over_status == 'PRE' or (time(4, 0) <= now_et_t < time(9, 30)):
                         session_tag = '프리마켓'
                     else:
@@ -645,7 +644,6 @@ stock_title = rt['Name'] if rt['Name'] != ticker else selected_name_hint
 articles, news_score, pos_cnt, neg_cnt = fetch_realtime_news(ticker, stock_title, is_us=is_us, limit=8)
 
 news_adj = (news_score * 0.012) if use_news_weight else 0.0
-# 정규장 외 시간(프리·애프터마켓)에서 현재 체결가가 전일 종가와 다르면 현재 체결가를 개장 시가 기준으로 사용
 has_extended_quote = is_us and (not is_intraday) and (rt['Close'] > 0) and (abs(rt['Close'] - base_close) > 1e-4)
 
 if is_intraday:
