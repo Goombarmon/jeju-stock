@@ -3,33 +3,94 @@ import FinanceDataReader as fdr
 import pandas as pd
 import numpy as np
 import requests
+import xml.etree.ElementTree as ET
 import matplotlib.pyplot as plt
+from urllib.parse import quote
+from email.utils import parsedate_to_datetime
 from datetime import datetime, timedelta, time
 from zoneinfo import ZoneInfo
 from sklearn.ensemble import RandomForestRegressor
 from sklearn.metrics import mean_absolute_error
 
-st.set_page_config(page_title="국내주식 장 마감 예측기", layout="centered")
+st.set_page_config(page_title="국내주식 장 마감 & 실시간 뉴스 예측기", layout="centered")
 KST = ZoneInfo('Asia/Seoul')
+
+POS_WORDS = [
+    '수주', '최대 실적', '최대실적', '호실적', '급등', '상승', '신고가', '공급계약',
+    '흑자', '성장', '돌파', '강세', '기대', '상향', '수혜', '개발', '양산', '특허', '상한가'
+]
+NEG_WORDS = [
+    '적자', '하락', '급락', '약세', '우려', '유상증자', '전환사채', '피크아웃',
+    '둔화', '축소', '하향', '소송', '제재', '이탈', '손실', '부진', '매도', '하한가'
+]
 
 @st.cache_data(ttl=86400)
 def load_krx_list():
-    """코스피·코스닥 전체 종목 목록 불러오기 (24시간 캐시)"""
     try:
         krx = fdr.StockListing('KRX')
         krx = krx[krx['Code'].str.len() == 6].copy()
         krx['label'] = krx['Name'] + " (" + krx['Code'] + ")"
         return dict(zip(krx['label'], krx['Code']))
     except Exception:
-        # 목록 조회 지연 시 기본 주요 종목 제공
         return {
             "제주반도체 (080220)": "080220",
             "삼성전자 (005930)": "005930",
             "SK하이닉스 (000660)": "000660",
-            "한미반도체 (042700)": "042700",
-            "리노공업 (058470)": "058470",
-            "HPSP (403870)": "403870"
+            "한미반도체 (042700)": "042700"
         }
+
+def fetch_realtime_news(stock_name, limit=8):
+    """구글 뉴스 RSS로 종목 관련 실시간 뉴스 수집 및 호재/악재 점수 산출"""
+    query = quote(f"{stock_name} 주가 OR {stock_name} 실적")
+    rss_url = f"https://news.google.com/rss/search?q={query}&hl=ko&gl=KR&ceid=KR:ko"
+    articles = []
+    pos_hits, neg_hits = 0, 0
+
+    try:
+        res = requests.get(rss_url, headers={'User-Agent': 'Mozilla/5.0'}, timeout=8)
+        if res.status_code == 200:
+            root = ET.fromstring(res.content)
+            for item in root.findall('.//item')[:limit]:
+                raw_title = item.findtext('title', '').strip()
+                link = item.findtext('link', '').strip()
+                pub_raw = item.findtext('pubDate', '').strip()
+
+                if ' - ' in raw_title:
+                    title, press = raw_title.rsplit(' - ', 1)
+                else:
+                    title, press = raw_title, '언론사'
+
+                try:
+                    dt_kst = parsedate_to_datetime(pub_raw).astimezone(KST)
+                    time_str = dt_kst.strftime('%m-%d %H:%M')
+                except Exception:
+                    time_str = ''
+
+                p_cnt = sum(1 for w in POS_WORDS if w in title)
+                n_cnt = sum(1 for w in NEG_WORDS if w in title)
+                pos_hits += p_cnt
+                neg_hits += n_cnt
+
+                if p_cnt > n_cnt:
+                    tag = "호재"
+                elif n_cnt > p_cnt:
+                    tag = "악재"
+                else:
+                    tag = "중립"
+
+                articles.append({
+                    'title': title,
+                    'press': press,
+                    'time': time_str,
+                    'link': link,
+                    'tag': tag
+                })
+    except Exception:
+        pass
+
+    total_hits = pos_hits + neg_hits
+    sentiment_score = (pos_hits - neg_hits) / total_hits if total_hits > 0 else 0.0
+    return articles, sentiment_score, pos_hits, neg_hits
 
 def parse_price_num(val, default=0):
     if val is None:
@@ -102,7 +163,6 @@ def get_target_closing_session(now_kst):
     return target_date, is_intraday, progress
 
 def round_krx_tick(price):
-    """국내 증시(코스피·코스닥) 가격대별 호가 단위 반올림"""
     if price >= 500000:
         return int(round(price, -3))
     elif price >= 200000:
@@ -117,7 +177,7 @@ def round_krx_tick(price):
         return int(round(price / 5.0) * 5)
     return int(round(price))
 
-st.title("국내주식 장 마감(15:30) 실시간 예측기")
+st.title("국내주식 장 마감 & 실시간 뉴스 예측기")
 
 stock_map = load_krx_list()
 labels = list(stock_map.keys())
@@ -129,20 +189,22 @@ with col_search:
 with col_direct:
     custom_code = st.text_input("코드 직접입력", placeholder="예: 005930", max_chars=6)
 
-ticker = custom_code.strip() if len(custom_code.strip()) == 6 and custom_code.strip().isdigit() else stock_map[selected_label]
-display_title = f"종목코드 {ticker}" if custom_code.strip() else selected_label
+use_news_weight = st.checkbox("실시간 뉴스 호재/악재 점수 예측가에 반영 (최대 ±1.2% 보정)", value=True)
 
-st.button("실시간 시세 반영 & 15:30 마감가 재계산", type="primary", use_container_width=True)
+ticker = custom_code.strip() if len(custom_code.strip()) == 6 and custom_code.strip().isdigit() else stock_map[selected_label]
+selected_name_hint = selected_label.split(" (")[0] if not custom_code.strip() else ticker
+
+st.button("실시간 시세 · 뉴스 반영 & 마감가 재계산", type="primary", use_container_width=True)
 
 now_kst = datetime.now(KST)
 target_date, is_intraday, progress = get_target_closing_session(now_kst)
 
-with st.spinner(f"{display_title} 데이터 분석 중..."):
+with st.spinner("실시간 주가 데이터와 최신 뉴스를 분석 중입니다..."):
     df = fdr.DataReader(ticker, '2023-01-01')[['Open', 'High', 'Low', 'Close', 'Volume']].copy()
     df = df[df['Close'] > 0].copy()
 
     if len(df) < 80:
-        st.warning("상장 기간이 너무 짧아(80거래일 미만) 머신러닝 예측을 수행할 수 없습니다. 다른 종목을 선택해주세요.")
+        st.warning("상장 기간이 짧아(80거래일 미만) 예측을 수행할 수 없습니다. 다른 종목을 선택해주세요.")
         st.stop()
 
     df['Open'] = np.where(df['Open'] <= 0, df['Close'], df['Open'])
@@ -150,6 +212,11 @@ with st.spinner(f"{display_title} 데이터 분석 중..."):
     df['Low'] = np.where(df['Low'] <= 0, df['Close'], df['Low'])
 
     rt = get_realtime_stock(ticker, fallback_row=df.iloc[-1])
+    stock_title = rt['Name'] if rt['Name'] != ticker else selected_name_hint
+
+    # 실시간 뉴스 수집 및 감성 점수 계산
+    articles, news_score, pos_cnt, neg_cnt = fetch_realtime_news(stock_title, limit=8)
+
     today_ts = pd.Timestamp(now_kst.strftime('%Y-%m-%d'))
     if now_kst.weekday() < 5:
         df.loc[today_ts] = [rt['Open'], rt['High'], rt['Low'], rt['Close'], rt['Volume']]
@@ -194,16 +261,20 @@ with st.spinner(f"{display_title} 데이터 분석 중..."):
         m.fit(X, train_df[col])
         preds[col] = float(m.predict(base_row)[0])
 
+    # 뉴스 심리 보정치 적용 (체크 시 최대 ±1.2% 반영)
+    news_adj = (news_score * 0.012) if use_news_weight else 0.0
+
     if is_intraday:
         pred_open = rt['Open']
-        pred_close = round_krx_tick(rt['Close'] * (1.0 + preds['T_Close'] * (1.0 - progress)))
-        pred_high = max(rt['High'], round_krx_tick(base_close * (1.0 + preds['T_High'])))
-        pred_low = min(rt['Low'], round_krx_tick(base_close * (1.0 + preds['T_Low'])))
+        rem_ret = (preds['T_Close'] + news_adj) * (1.0 - progress)
+        pred_close = round_krx_tick(rt['Close'] * (1.0 + rem_ret))
+        pred_high = max(rt['High'], round_krx_tick(base_close * (1.0 + preds['T_High'] + max(0, news_adj))))
+        pred_low = min(rt['Low'], round_krx_tick(base_close * (1.0 + preds['T_Low'] + min(0, news_adj))))
     else:
-        pred_open = round_krx_tick(base_close * (1.0 + preds['T_Open']))
-        pred_close = round_krx_tick(base_close * (1.0 + preds['T_Close']))
-        pred_high = max(pred_open, pred_close, round_krx_tick(base_close * (1.0 + preds['T_High'])))
-        pred_low = min(pred_open, pred_close, round_krx_tick(base_close * (1.0 + preds['T_Low'])))
+        pred_open = round_krx_tick(base_close * (1.0 + preds['T_Open'] + news_adj * 0.5))
+        pred_close = round_krx_tick(base_close * (1.0 + preds['T_Close'] + news_adj))
+        pred_high = max(pred_open, pred_close, round_krx_tick(base_close * (1.0 + preds['T_High'] + max(0, news_adj))))
+        pred_low = min(pred_open, pred_close, round_krx_tick(base_close * (1.0 + preds['T_Low'] + min(0, news_adj))))
 
     slots = ['09:00 (시가)', '10:00', '11:00', '12:00', '13:00', '14:00', '15:00', '15:30 (마감)']
     weights = [0.0, 0.25, 0.40, 0.50, 0.62, 0.78, 0.92, 1.0]
@@ -222,15 +293,16 @@ with st.spinner(f"{display_title} 데이터 분석 중..."):
 
 total_ret_pct = ((pred_close - base_close) / base_close) * 100
 target_str = target_date.strftime('%Y-%m-%d')
-stock_title = rt['Name'] if rt['Name'] != ticker else display_title
 
-st.subheader(f"[{stock_title}] 목표: {target_str} 15:30 장 마감")
+st.subheader(f"[{stock_title} ({ticker})] 목표: {target_str} 15:30 장 마감")
 st.caption(f"조회 시각: {now_kst.strftime('%Y-%m-%d %H:%M:%S')} KST ({rt['source']})")
 
-c1, c2, c3 = st.columns(3)
+c1, c2, c3, c4 = st.columns(4)
 c1.metric("기준 종가 / 현재가", f"{rt['Close']:,}원", f"기준 {int(base_close):,}원")
 c2.metric("15:30 마감 예측가", f"{pred_close:,}원", f"{total_ret_pct:+.2f}%")
 c3.metric("예상 변동 범위", f"{pred_low:,}~{pred_high:,}", f"오차 ±{mae_pct:.2f}%")
+news_label = "호재 우세" if news_score > 0.1 else ("악재 우세" if news_score < -0.1 else "중립")
+c4.metric("실시간 뉴스 심리", news_label, f"호재 {pos_cnt} / 악재 {neg_cnt}")
 
 st.table(pd.DataFrame(rows))
 
@@ -250,3 +322,12 @@ ax.set_title(f"{ticker} - Forecast Until {target_str} 15:30")
 ax.grid(True, alpha=0.3)
 plt.tight_layout()
 st.pyplot(fig)
+
+st.divider()
+st.subheader(f"실시간 {stock_title} 관련 최신 뉴스")
+if articles:
+    for art in articles:
+        badge = "🟢 [호재]" if art['tag'] == "호재" else ("🔴 [악재]" if art['tag'] == "악재" else "⚪ [중립]")
+        st.markdown(f"- {badge} [{art['title']}]({art['link']}) `({art['press']} · {art['time']})`")
+else:
+    st.info("현재 불러올 수 있는 최신 뉴스가 없습니다.")
