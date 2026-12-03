@@ -76,10 +76,26 @@ def load_us_list():
         pass
     return base_us
 
-@st.cache_data(ttl=300)
+@st.cache_data(ttl=180)
 def get_realtime_usdkrw():
-    """실시간 원/달러 환율 조회 (5분 캐시)"""
-    headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'}
+    """국내 증권사·네이버 기준 실시간 원/달러 환율 우선 조회 (3분 캐시)"""
+    headers = {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+        'Referer': 'https://m.stock.naver.com/'
+    }
+    try:
+        url = "https://m.stock.naver.com/front-api/marketIndex/productDetail?category=exchange&reutersCode=FX_USDKRW"
+        res = requests.get(url, headers=headers, timeout=4)
+        if res.status_code == 200:
+            result = res.json().get('result', {})
+            raw_val = result.get('closePrice') or result.get('calcPrice')
+            if raw_val:
+                rate = float(str(raw_val).replace(',', '').strip())
+                if rate > 500:
+                    return rate
+    except Exception:
+        pass
+
     try:
         url = "https://query1.finance.yahoo.com/v8/finance/chart/KRW=X?interval=1d&range=2d"
         res = requests.get(url, headers=headers, timeout=4)
@@ -99,7 +115,7 @@ def get_realtime_usdkrw():
             return float(df_fx['Close'].iloc[-1])
     except Exception:
         pass
-    return 1321.5
+    return 1400.0
 
 @st.cache_data(ttl=1800)
 def load_macro_features(is_us=False):
@@ -194,24 +210,45 @@ def get_realtime_krx(code, fallback_close=0):
                     'Low': min(low_p, now_p) if low_p > 0 else now_p,
                     'Close': now_p,
                     'Volume': vol,
-                    'source': '실시간 API'
+                    'source': '실시간 API',
+                    'session': '정규장'
                 }
     except Exception:
         pass
 
     p = int(fallback_close)
-    return {'Name': code, 'Open': p, 'High': p, 'Low': p, 'Close': p, 'Volume': 0, 'source': '기준 종가'}
+    return {'Name': code, 'Open': p, 'High': p, 'Low': p, 'Close': p, 'Volume': 0, 'source': '기준 종가', 'session': '마감'}
 
 def get_realtime_us(ticker, fallback_close=0.0):
+    """정규장 + 프리마켓(Pre-Market) + 애프터마켓(Post-Market) 실시간 시세 통합 조회"""
     headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'}
     try:
-        url = f"https://query1.finance.yahoo.com/v8/finance/chart/{ticker}?interval=1d&range=5d"
-        res = requests.get(url, headers=headers, timeout=4)
+        url = f"https://query1.finance.yahoo.com/v8/finance/chart/{ticker}?interval=5m&range=1d&includePrePost=true"
+        res = requests.get(url, headers=headers, timeout=5)
         if res.status_code == 200:
             result = res.json().get('chart', {}).get('result')
             if result:
                 meta = result[0].get('meta', {})
-                now_p = float(meta.get('regularMarketPrice') or 0)
+                market_state = str(meta.get('marketState') or '').upper()
+                reg_p = float(meta.get('regularMarketPrice') or 0)
+                pre_p = float(meta.get('preMarketPrice') or 0)
+                post_p = float(meta.get('postMarketPrice') or 0)
+
+                # 장외(프리·애프터) 5분봉 최신 체결가 추출
+                closes = result[0].get('indicators', {}).get('quote', [{}])[0].get('close', [])
+                valid_closes = [float(c) for c in closes if c is not None and c > 0]
+                latest_bar_p = valid_closes[-1] if valid_closes else 0.0
+
+                if market_state == 'PRE' and (pre_p > 0 or latest_bar_p > 0):
+                    now_p = pre_p if pre_p > 0 else latest_bar_p
+                    session_tag = '프리마켓'
+                elif ('POST' in market_state or market_state == 'CLOSED') and (post_p > 0 or (latest_bar_p > 0 and abs(latest_bar_p - reg_p) > 1e-4)):
+                    now_p = post_p if post_p > 0 else latest_bar_p
+                    session_tag = '애프터마켓'
+                else:
+                    now_p = reg_p if reg_p > 0 else latest_bar_p
+                    session_tag = '정규장' if market_state == 'REGULAR' else '정규장 종가'
+
                 if now_p > 0:
                     open_p = float(meta.get('regularMarketOpen') or now_p)
                     high_p = float(meta.get('regularMarketDayHigh') or now_p)
@@ -220,18 +257,19 @@ def get_realtime_us(ticker, fallback_close=0.0):
                     name = meta.get('shortName') or meta.get('symbol') or ticker
                     return {
                         'Name': name,
-                        'Open': open_p,
-                        'High': max(high_p, now_p),
-                        'Low': min(low_p, now_p) if low_p > 0 else now_p,
+                        'Open': open_p if session_tag == '정규장' else now_p,
+                        'High': max(high_p, now_p) if session_tag == '정규장' else now_p,
+                        'Low': min(low_p, now_p) if (session_tag == '정규장' and low_p > 0) else now_p,
                         'Close': now_p,
                         'Volume': vol,
-                        'source': 'Yahoo 실시간'
+                        'source': f'Yahoo {session_tag}',
+                        'session': session_tag
                     }
     except Exception:
         pass
 
     p = float(fallback_close)
-    return {'Name': ticker, 'Open': p, 'High': p, 'Low': p, 'Close': p, 'Volume': 0, 'source': '기준 종가'}
+    return {'Name': ticker, 'Open': p, 'High': p, 'Low': p, 'Close': p, 'Volume': 0, 'source': '기준 종가', 'session': '마감'}
 
 def get_session_info(is_us):
     if not is_us:
@@ -460,6 +498,7 @@ news_query = f"{ticker} 미국주식" if is_us else stock_title
 articles, news_score, pos_cnt, neg_cnt = fetch_realtime_news(news_query, limit=8)
 
 news_adj = (news_score * 0.012) if use_news_weight else 0.0
+is_premarket = is_us and (rt.get('session') == '프리마켓') and not is_intraday
 
 if is_intraday:
     pred_open = rt['Open']
@@ -467,6 +506,13 @@ if is_intraday:
     pred_close = round_price(rt['Close'] * (1.0 + rem_ret), is_us)
     pred_high = max(rt['High'], pred_open, pred_close, round_price(base_close * (1.0 + preds['T_High'] + max(0, news_adj)), is_us))
     pred_low = min(rt['Low'], pred_open, pred_close, round_price(base_close * (1.0 + preds['T_Low'] + min(0, news_adj)), is_us))
+elif is_premarket:
+    # 프리마켓 급등/급락 시 현재 프리마켓 시세를 개장 예상가로 반영해 마감가 계산
+    pred_open = round_price(rt['Close'], True)
+    intraday_delta = (preds['T_Close'] - preds['T_Open']) + news_adj
+    pred_close = round_price(rt['Close'] * (1.0 + intraday_delta), True)
+    pred_high = max(pred_open, pred_close, round_price(rt['Close'] * (1.0 + max(0.0, preds['T_High'] - preds['T_Open']) + max(0, news_adj)), True))
+    pred_low = min(pred_open, pred_close, round_price(rt['Close'] * (1.0 + min(0.0, preds['T_Low'] - preds['T_Open']) + min(0, news_adj)), True))
 else:
     pred_open = round_price(base_close * (1.0 + preds['T_Open'] + news_adj * 0.5), is_us)
     pred_close = round_price(base_close * (1.0 + preds['T_Close'] + news_adj), is_us)
@@ -517,7 +563,7 @@ if usdkrw_rate:
     low_krw = int(round(pred_low * usdkrw_rate, -1))
     high_krw = int(round(pred_high * usdkrw_rate, -1))
 
-    r1_c1.metric("기준 종가 / 현재가", fmt_price(rt['Close'], True), f"{now_krw:,}원 (기준 {fmt_price(base_close, True)})")
+    r1_c1.metric("현재가 (프리·정규장 반영)", fmt_price(rt['Close'], True), f"{now_krw:,}원 (전일종가 {fmt_price(base_close, True)})")
     r1_c2.metric("장 마감 예측가", fmt_price(pred_close, True), f"{total_ret_pct:+.2f}% ({pred_krw:,}원)")
     r2_c1.metric("신뢰 변동 범위", f"{fmt_price(pred_low, True)} ~ {fmt_price(pred_high, True)}", f"{low_krw:,}~{high_krw:,}원 (±{mae_pct:.2f}%)")
 else:
