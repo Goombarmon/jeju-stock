@@ -508,9 +508,25 @@ fx_caption = f" | 적용 환율: 1달러 = {usdkrw_rate:,.2f}원" if usdkrw_rate
 st.subheader(f"[{stock_title} ({ticker})] 목표: {close_label}")
 st.caption(f"조회: {now_kst_str} KST ({rt['source']}){fx_caption} | {macro_summary}")
 
-c1, c2, c3, c4 = st.columns(4)
-c1.metric("기준 종가 / 현재가", fmt_price(rt['Close'], is_us, usdkrw_rate), f"기준 {fmt_price(base_close, is_us)}")
-c2.metric("장 마감 예측가", fmt_price(pred_close, is_us, usdkrw_rate), f"{total_ret_pct:+.2f}%")
+r1_c1, r1_c2 = st.columns(2)
+r2_c1, r2_c2 = st.columns(2)
+
+if usdkrw_rate:
+    now_krw = int(round(rt['Close'] * usdkrw_rate, -1))
+    pred_krw = int(round(pred_close * usdkrw_rate, -1))
+    low_krw = int(round(pred_low * usdkrw_rate, -1))
+    high_krw = int(round(pred_high * usdkrw_rate, -1))
+
+    r1_c1.metric("기준 종가 / 현재가", fmt_price(rt['Close'], True), f"{now_krw:,}원 (기준 {fmt_price(base_close, True)})")
+    r1_c2.metric("장 마감 예측가", fmt_price(pred_close, True), f"{total_ret_pct:+.2f}% ({pred_krw:,}원)")
+    r2_c1.metric("신뢰 변동 범위", f"{fmt_price(pred_low, True)} ~ {fmt_price(pred_high, True)}", f"{low_krw:,}~{high_krw:,}원 (±{mae_pct:.2f}%)")
+else:
+    r1_c1.metric("기준 종가 / 현재가", fmt_price(rt['Close'], is_us), f"기준 {fmt_price(base_close, is_us)}")
+    r1_c2.metric("장 마감 예측가", fmt_price(pred_close, is_us), f"{total_ret_pct:+.2f}%")
+    r2_c1.metric("신뢰 변동 범위", f"{fmt_price(pred_low, is_us)} ~ {fmt_price(pred_high, is_us)}", f"검증 오차 ±{mae_pct:.2f}%")
+
+news_label = "호재 우세" if news_score > 0.1 else ("악재 우세" if news_score < -0.1 else "중립")
+r2_c2.metric("실시간 뉴스 심리", news_label, f"호재 {pos_cnt} / 악재 {neg_cnt}")
 
 if usdkrw_rate:
     low_krw = int(round(pred_low * usdkrw_rate, -1))
