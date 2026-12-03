@@ -1,0 +1,7 @@
+streamlit
+finance-datareader
+scikit-learn
+requests
+matplotlib
+pandas
+numpy
