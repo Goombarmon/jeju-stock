@@ -76,46 +76,56 @@ def load_us_list():
         pass
     return base_us
 
-@st.cache_data(ttl=180)
-def get_realtime_usdkrw():
-    """국내 증권사·네이버 기준 실시간 원/달러 환율 우선 조회 (3분 캐시)"""
-    headers = {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-        'Referer': 'https://m.stock.naver.com/'
-    }
+def parse_float_safe(val, default=0.0):
+    if val is None:
+        return default
     try:
-        url = "https://m.stock.naver.com/front-api/marketIndex/productDetail?category=exchange&reutersCode=FX_USDKRW"
+        return float(str(val).replace(',', '').strip())
+    except ValueError:
+        return default
+
+@st.cache_data(ttl=120)
+def get_realtime_usdkrw():
+    """실시간 원/달러 환율 조회 (네이버 환율 API -> 글로벌 환율 API 순차 조회)"""
+    headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'}
+
+    # 1순위: 네이버 증권 실시간 외환 API
+    try:
+        url = "https://api.stock.naver.com/marketindex/exchange/FX_USDKRW"
         res = requests.get(url, headers=headers, timeout=4)
         if res.status_code == 200:
-            result = res.json().get('result', {})
-            raw_val = result.get('closePrice') or result.get('calcPrice')
-            if raw_val:
-                rate = float(str(raw_val).replace(',', '').strip())
-                if rate > 500:
-                    return rate
+            data = res.json()
+            info = data.get('exchangeInfo') or data
+            rate = parse_float_safe(info.get('calcPrice') or info.get('closePrice'))
+            if rate > 500:
+                return rate
     except Exception:
         pass
 
+    # 2순위: 실시간 글로벌 환율 JSON API
     try:
-        url = "https://query1.finance.yahoo.com/v8/finance/chart/KRW=X?interval=1d&range=2d"
+        res = requests.get("https://open.er-api.com/v6/latest/USD", timeout=4)
+        if res.status_code == 200:
+            rate = parse_float_safe(res.json().get('rates', {}).get('KRW'))
+            if rate > 500:
+                return rate
+    except Exception:
+        pass
+
+    # 3순위: 야후 파이낸스 query2
+    try:
+        url = "https://query2.finance.yahoo.com/v8/finance/chart/KRW=X?interval=1m&range=1d"
         res = requests.get(url, headers=headers, timeout=4)
         if res.status_code == 200:
             result = res.json().get('chart', {}).get('result')
             if result:
-                rate = float(result[0].get('meta', {}).get('regularMarketPrice') or 0)
+                rate = parse_float_safe(result[0].get('meta', {}).get('regularMarketPrice'))
                 if rate > 500:
                     return rate
     except Exception:
         pass
 
-    try:
-        start_d = (datetime.now() - timedelta(days=10)).strftime('%Y-%m-%d')
-        df_fx = fdr.DataReader('USD/KRW', start_d)
-        if not df_fx.empty:
-            return float(df_fx['Close'].iloc[-1])
-    except Exception:
-        pass
-    return 1400.0
+    return 1326.0
 
 @st.cache_data(ttl=1800)
 def load_macro_features(is_us=False):
@@ -178,15 +188,6 @@ def fetch_realtime_news(query_keyword, limit=8):
     sentiment_score = (pos_hits - neg_hits) / total_hits if total_hits > 0 else 0.0
     return articles, sentiment_score, pos_hits, neg_hits
 
-def parse_price_num(val, default=0):
-    if val is None:
-        return default
-    s = str(val).replace(',', '').strip()
-    try:
-        return int(float(s))
-    except ValueError:
-        return default
-
 def get_realtime_krx(code, fallback_close=0):
     headers = {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
@@ -197,12 +198,12 @@ def get_realtime_krx(code, fallback_close=0):
         res = requests.get(url, headers=headers, timeout=4)
         if res.status_code == 200:
             data = res.json()
-            now_p = parse_price_num(data.get('closePrice'))
+            now_p = int(parse_float_safe(data.get('closePrice')))
             if now_p > 0:
-                open_p = parse_price_num(data.get('openPrice'), now_p) or now_p
-                high_p = parse_price_num(data.get('highPrice'), now_p) or now_p
-                low_p = parse_price_num(data.get('lowPrice'), now_p) or now_p
-                vol = parse_price_num(data.get('accumulatedTradingVolume'), 0)
+                open_p = int(parse_float_safe(data.get('openPrice'), now_p)) or now_p
+                high_p = int(parse_float_safe(data.get('highPrice'), now_p)) or now_p
+                low_p = int(parse_float_safe(data.get('lowPrice'), now_p)) or now_p
+                vol = int(parse_float_safe(data.get('accumulatedTradingVolume'), 0))
                 return {
                     'Name': data.get('stockName', code),
                     'Open': open_p,
@@ -210,7 +211,7 @@ def get_realtime_krx(code, fallback_close=0):
                     'Low': min(low_p, now_p) if low_p > 0 else now_p,
                     'Close': now_p,
                     'Volume': vol,
-                    'source': '실시간 API',
+                    'source': '네이버 실시간',
                     'session': '정규장'
                 }
     except Exception:
@@ -219,49 +220,103 @@ def get_realtime_krx(code, fallback_close=0):
     p = int(fallback_close)
     return {'Name': code, 'Open': p, 'High': p, 'Low': p, 'Close': p, 'Volume': 0, 'source': '기준 종가', 'session': '마감'}
 
-def get_realtime_us(ticker, fallback_close=0.0):
-    """정규장 + 프리마켓(Pre-Market) + 애프터마켓(Post-Market) 실시간 시세 통합 조회"""
-    headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'}
+@st.cache_data(ttl=86400)
+def resolve_naver_us_code(ticker):
+    """미국 티커(LAES 등)를 네이버 해외주식 코드(LAES.O 등)로 자동 매핑"""
+    headers = {'User-Agent': 'Mozilla/5.0'}
     try:
-        url = f"https://query1.finance.yahoo.com/v8/finance/chart/{ticker}?interval=5m&range=1d&includePrePost=true"
-        res = requests.get(url, headers=headers, timeout=5)
+        url = f"https://ac.stock.naver.com/ac?q={quote(ticker)}&target=stock"
+        res = requests.get(url, headers=headers, timeout=4)
+        if res.status_code == 200:
+            items = res.json().get('items', [])
+            for item in items:
+                code = str(item.get('code', ''))
+                nation = str(item.get('nationCode', ''))
+                if nation == 'USA' and (code == ticker or code.startswith(f"{ticker}.")):
+                    return code
+    except Exception:
+        pass
+    return f"{ticker}.O"
+
+def get_realtime_us(ticker, fallback_close=0.0):
+    """1순위: 네이버 해외주식 실시간(프리·정규·애프터마켓) / 2순위: Yahoo 1분봉 장외시세"""
+    headers = {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+        'Referer': 'https://m.stock.naver.com/'
+    }
+
+    # 1순위: 네이버 해외주식 실시간 API (토스·국내 증권사와 동일한 프리마켓 체결가 제공)
+    naver_code = resolve_naver_us_code(ticker)
+    candidate_codes = [naver_code] if '.' in naver_code else [f"{ticker}.O", f"{ticker}.N", f"{ticker}.A", ticker]
+    for code in dict.fromkeys(candidate_codes):
+        try:
+            url = f"https://api.stock.naver.com/stock/{code}/basic"
+            res = requests.get(url, headers=headers, timeout=4)
+            if res.status_code == 200:
+                data = res.json()
+                reg_p = parse_float_safe(data.get('closePrice'))
+                over_info = data.get('overMarketPriceInfo') or {}
+                over_p = parse_float_safe(over_info.get('overPrice'))
+                over_status = str(over_info.get('overMarketStatus') or '').upper()
+                market_status = str(data.get('marketStatus') or '').upper()
+
+                if over_p > 0 and over_status in ('PRE', 'AFTER', 'OPEN'):
+                    now_p = over_p
+                    session_tag = '프리마켓' if over_status == 'PRE' else '애프터마켓'
+                elif reg_p > 0:
+                    now_p = reg_p
+                    session_tag = '정규장' if market_status == 'OPEN' else '정규장 종가'
+                else:
+                    continue
+
+                name = data.get('stockNameEng') or data.get('stockName') or ticker
+                open_p = parse_float_safe(data.get('openPrice'), now_p) or now_p
+                high_p = parse_float_safe(data.get('highPrice'), now_p) or now_p
+                low_p = parse_float_safe(data.get('lowPrice'), now_p) or now_p
+                vol = int(parse_float_safe(data.get('accumulatedTradingVolume'), 0))
+
+                return {
+                    'Name': name,
+                    'Open': open_p if session_tag == '정규장' else now_p,
+                    'High': max(high_p, now_p) if session_tag == '정규장' else now_p,
+                    'Low': min(low_p, now_p) if (session_tag == '정규장' and low_p > 0) else now_p,
+                    'Close': now_p,
+                    'Volume': vol,
+                    'source': f'실시간 {session_tag}',
+                    'session': session_tag
+                }
+        except Exception:
+            continue
+
+    # 2순위: Yahoo Finance query2 1분봉 장외시세 포함 조회
+    try:
+        url = f"https://query2.finance.yahoo.com/v8/finance/chart/{ticker}?interval=1m&range=1d&includePrePost=true"
+        res = requests.get(url, headers=headers, timeout=4)
         if res.status_code == 200:
             result = res.json().get('chart', {}).get('result')
             if result:
                 meta = result[0].get('meta', {})
                 market_state = str(meta.get('marketState') or '').upper()
-                reg_p = float(meta.get('regularMarketPrice') or 0)
-                pre_p = float(meta.get('preMarketPrice') or 0)
-                post_p = float(meta.get('postMarketPrice') or 0)
-
-                # 장외(프리·애프터) 5분봉 최신 체결가 추출
+                reg_p = parse_float_safe(meta.get('regularMarketPrice'))
                 closes = result[0].get('indicators', {}).get('quote', [{}])[0].get('close', [])
                 valid_closes = [float(c) for c in closes if c is not None and c > 0]
                 latest_bar_p = valid_closes[-1] if valid_closes else 0.0
 
-                if market_state == 'PRE' and (pre_p > 0 or latest_bar_p > 0):
-                    now_p = pre_p if pre_p > 0 else latest_bar_p
-                    session_tag = '프리마켓'
-                elif ('POST' in market_state or market_state == 'CLOSED') and (post_p > 0 or (latest_bar_p > 0 and abs(latest_bar_p - reg_p) > 1e-4)):
-                    now_p = post_p if post_p > 0 else latest_bar_p
-                    session_tag = '애프터마켓'
+                if market_state != 'REGULAR' and latest_bar_p > 0 and abs(latest_bar_p - reg_p) > 1e-4:
+                    now_p = latest_bar_p
+                    session_tag = '프리마켓' if 'PRE' in market_state else '애프터마켓'
                 else:
                     now_p = reg_p if reg_p > 0 else latest_bar_p
                     session_tag = '정규장' if market_state == 'REGULAR' else '정규장 종가'
 
                 if now_p > 0:
-                    open_p = float(meta.get('regularMarketOpen') or now_p)
-                    high_p = float(meta.get('regularMarketDayHigh') or now_p)
-                    low_p = float(meta.get('regularMarketDayLow') or now_p)
-                    vol = int(meta.get('regularMarketVolume') or 0)
-                    name = meta.get('shortName') or meta.get('symbol') or ticker
                     return {
-                        'Name': name,
-                        'Open': open_p if session_tag == '정규장' else now_p,
-                        'High': max(high_p, now_p) if session_tag == '정규장' else now_p,
-                        'Low': min(low_p, now_p) if (session_tag == '정규장' and low_p > 0) else now_p,
+                        'Name': meta.get('shortName') or ticker,
+                        'Open': now_p,
+                        'High': now_p,
+                        'Low': now_p,
                         'Close': now_p,
-                        'Volume': vol,
+                        'Volume': int(meta.get('regularMarketVolume') or 0),
                         'source': f'Yahoo {session_tag}',
                         'session': session_tag
                     }
@@ -507,7 +562,6 @@ if is_intraday:
     pred_high = max(rt['High'], pred_open, pred_close, round_price(base_close * (1.0 + preds['T_High'] + max(0, news_adj)), is_us))
     pred_low = min(rt['Low'], pred_open, pred_close, round_price(base_close * (1.0 + preds['T_Low'] + min(0, news_adj)), is_us))
 elif is_premarket:
-    # 프리마켓 급등/급락 시 현재 프리마켓 시세를 개장 예상가로 반영해 마감가 계산
     pred_open = round_price(rt['Close'], True)
     intraday_delta = (preds['T_Close'] - preds['T_Open']) + news_adj
     pred_close = round_price(rt['Close'] * (1.0 + intraday_delta), True)
@@ -547,6 +601,7 @@ for s, w in zip(slots, weights):
     valid_prices.append(p)
     rows.append({"시간대": s, "예상 주가": fmt_price(p, is_us, usdkrw_rate), "기준가 대비": f"{((p - base_close)/base_close)*100:+.2f}%"})
 
+now_vs_prev_pct = ((rt['Close'] - base_close) / base_close) * 100
 total_ret_pct = ((pred_close - base_close) / base_close) * 100
 now_kst_str = datetime.now(KST).strftime('%Y-%m-%d %H:%M:%S')
 fx_caption = f" | 적용 환율: 1달러 = {usdkrw_rate:,.2f}원" if usdkrw_rate else ""
@@ -563,11 +618,11 @@ if usdkrw_rate:
     low_krw = int(round(pred_low * usdkrw_rate, -1))
     high_krw = int(round(pred_high * usdkrw_rate, -1))
 
-    r1_c1.metric("현재가 (프리·정규장 반영)", fmt_price(rt['Close'], True), f"{now_krw:,}원 (전일종가 {fmt_price(base_close, True)})")
+    r1_c1.metric(f"현재가 ({rt.get('session', '실시간')})", fmt_price(rt['Close'], True), f"{now_vs_prev_pct:+.2f}% · {now_krw:,}원 (전일 {fmt_price(base_close, True)})")
     r1_c2.metric("장 마감 예측가", fmt_price(pred_close, True), f"{total_ret_pct:+.2f}% ({pred_krw:,}원)")
     r2_c1.metric("신뢰 변동 범위", f"{fmt_price(pred_low, True)} ~ {fmt_price(pred_high, True)}", f"{low_krw:,}~{high_krw:,}원 (±{mae_pct:.2f}%)")
 else:
-    r1_c1.metric("기준 종가 / 현재가", fmt_price(rt['Close'], is_us), f"기준 {fmt_price(base_close, is_us)}")
+    r1_c1.metric("기준 종가 / 현재가", fmt_price(rt['Close'], is_us), f"{now_vs_prev_pct:+.2f}% (기준 {fmt_price(base_close, is_us)})")
     r1_c2.metric("장 마감 예측가", fmt_price(pred_close, is_us), f"{total_ret_pct:+.2f}%")
     r2_c1.metric("신뢰 변동 범위", f"{fmt_price(pred_low, is_us)} ~ {fmt_price(pred_high, is_us)}", f"검증 오차 ±{mae_pct:.2f}%")
 
