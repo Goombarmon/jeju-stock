@@ -20,12 +20,16 @@ ET = ZoneInfo('America/New_York')
 POS_WORDS = [
     '수주', '최대 실적', '최대실적', '호실적', '급등', '상승', '신고가', '공급계약',
     '흑자', '성장', '돌파', '강세', '기대', '상향', '수혜', '개발', '양산', '특허', '상한가',
-    'surge', 'beat', 'record', 'rally', 'upgrade', 'growth', 'partnership', 'bullish'
+    '계약', '승인', '협력', '파트너십', '호조', '반등', '매수', '확대',
+    'surge', 'beat', 'record', 'rally', 'upgrade', 'growth', 'partnership', 'bullish',
+    'soar', 'jump', 'gain', 'deal', 'contract', 'launch', 'approve', 'buy'
 ]
 NEG_WORDS = [
     '적자', '하락', '급락', '약세', '우려', '유상증자', '전환사채', '피크아웃',
     '둔화', '축소', '하향', '소송', '제재', '이탈', '손실', '부진', '매도', '하한가',
-    'drop', 'miss', 'plunge', 'downgrade', 'lawsuit', 'offering', 'bearish', 'slump'
+    '적자전환', '감소', '악화', '취소', '지연', '조사', '과징금',
+    'drop', 'miss', 'plunge', 'downgrade', 'lawsuit', 'offering', 'bearish', 'slump',
+    'fall', 'decline', 'cut', 'loss', 'warn', 'delay', 'investigation', 'sell'
 ]
 
 @st.cache_data(ttl=86400)
@@ -86,10 +90,7 @@ def parse_float_safe(val, default=0.0):
 
 @st.cache_data(ttl=120)
 def get_realtime_usdkrw():
-    """실시간 원/달러 환율 조회 (네이버 환율 API -> 글로벌 환율 API 순차 조회)"""
     headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'}
-
-    # 1순위: 네이버 증권 실시간 외환 API
     try:
         url = "https://api.stock.naver.com/marketindex/exchange/FX_USDKRW"
         res = requests.get(url, headers=headers, timeout=4)
@@ -102,7 +103,6 @@ def get_realtime_usdkrw():
     except Exception:
         pass
 
-    # 2순위: 실시간 글로벌 환율 JSON API
     try:
         res = requests.get("https://open.er-api.com/v6/latest/USD", timeout=4)
         if res.status_code == 200:
@@ -112,7 +112,6 @@ def get_realtime_usdkrw():
     except Exception:
         pass
 
-    # 3순위: 야후 파이낸스 query2
     try:
         url = "https://query2.finance.yahoo.com/v8/finance/chart/KRW=X?interval=1m&range=1d"
         res = requests.get(url, headers=headers, timeout=4)
@@ -146,43 +145,159 @@ def load_macro_features(is_us=False):
             continue
     return macro_df.sort_index()
 
-@st.cache_data(ttl=600)
-def fetch_realtime_news(query_keyword, limit=8):
-    query = quote(f"{query_keyword} 주가 OR {query_keyword} 실적")
-    rss_url = f"https://news.google.com/rss/search?q={query}&hl=ko&gl=KR&ceid=KR:ko"
+@st.cache_data(ttl=86400)
+def resolve_naver_us_code(ticker):
+    headers = {'User-Agent': 'Mozilla/5.0'}
+    try:
+        url = f"https://ac.stock.naver.com/ac?q={quote(ticker)}&target=stock"
+        res = requests.get(url, headers=headers, timeout=4)
+        if res.status_code == 200:
+            items = res.json().get('items', [])
+            for item in items:
+                code = str(item.get('code', ''))
+                nation = str(item.get('nationCode', ''))
+                if nation == 'USA' and (code == ticker or code.startswith(f"{ticker}.")):
+                    return code
+    except Exception:
+        pass
+    return f"{ticker}.O"
+
+def classify_headline(title):
+    lower_title = title.lower()
+    p_cnt = sum(1 for w in POS_WORDS if w in lower_title)
+    n_cnt = sum(1 for w in NEG_WORDS if w in lower_title)
+    tag = "호재" if p_cnt > n_cnt else ("악재" if n_cnt > p_cnt else "중립")
+    return tag, p_cnt, n_cnt
+
+def fetch_realtime_news(ticker, stock_name, is_us=False, limit=8):
+    """국내(네이버 종목뉴스 API) / 미국(네이버 해외뉴스 API + Yahoo RSS + Google RSS 다중 수집)"""
+    headers = {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+        'Referer': 'https://m.stock.naver.com/'
+    }
+    raw_items = []
+
+    if not is_us:
+        # 1. 국내주식: 네이버 증권 종목 전용 뉴스 API
+        try:
+            url = f"https://m.stock.naver.com/api/news/stock/{ticker}?pageSize={limit}&page=1"
+            res = requests.get(url, headers=headers, timeout=5)
+            if res.status_code == 200:
+                data = res.json()
+                clusters = data if isinstance(data, list) else data.get('items', [])
+                for group in clusters:
+                    items = group.get('items', [group]) if isinstance(group, dict) else []
+                    for it in items:
+                        title = str(it.get('title') or it.get('tit') or '').strip()
+                        oid = str(it.get('officeId') or it.get('oid') or '')
+                        aid = str(it.get('articleId') or it.get('aid') or '')
+                        press = str(it.get('officeName') or it.get('ohnm') or '언론사')
+                        dt_raw = str(it.get('datetime') or it.get('dt') or '')
+                        if len(dt_raw) >= 12:
+                            time_str = f"{dt_raw[4:6]}-{dt_raw[6:8]} {dt_raw[8:10]}:{dt_raw[10:12]}"
+                        else:
+                            time_str = ''
+                        link = f"https://n.news.naver.com/mnews/article/{oid}/{aid}" if (oid and aid) else str(it.get('link') or '')
+                        if title and link:
+                            raw_items.append({'title': title, 'press': press, 'time': time_str, 'link': link})
+        except Exception:
+            pass
+    else:
+        # 1. 미국주식 1순위: 네이버 해외주식 종목 뉴스 API (한글 기사)
+        naver_code = resolve_naver_us_code(ticker)
+        for code in dict.fromkeys([naver_code, f"{ticker}.O", f"{ticker}.N", ticker]):
+            if len(raw_items) >= limit:
+                break
+            try:
+                url = f"https://api.stock.naver.com/news/worldstock/stock/{code}?pageSize={limit}&page=1"
+                res = requests.get(url, headers=headers, timeout=5)
+                if res.status_code == 200:
+                    data = res.json()
+                    clusters = data if isinstance(data, list) else data.get('items', [])
+                    for group in clusters:
+                        items = group.get('items', [group]) if isinstance(group, dict) else []
+                        for it in items:
+                            title = str(it.get('title') or it.get('tit') or '').strip()
+                            oid = str(it.get('officeId') or it.get('oid') or '')
+                            aid = str(it.get('articleId') or it.get('aid') or '')
+                            press = str(it.get('officeName') or it.get('ohnm') or '네이버해외')
+                            dt_raw = str(it.get('datetime') or it.get('dt') or '')
+                            if len(dt_raw) >= 12:
+                                time_str = f"{dt_raw[4:6]}-{dt_raw[6:8]} {dt_raw[8:10]}:{dt_raw[10:12]}"
+                            else:
+                                time_str = ''
+                            link = f"https://n.news.naver.com/mnews/article/{oid}/{aid}" if (oid and aid) else str(it.get('link') or '')
+                            if title and link:
+                                raw_items.append({'title': title, 'press': press, 'time': time_str, 'link': link})
+            except Exception:
+                continue
+
+        # 2. 미국주식 2순위: Yahoo Finance 티커 전용 RSS (영문 최신 속보)
+        if len(raw_items) < limit:
+            try:
+                y_rss = f"https://feeds.finance.yahoo.com/rss/2.0/headline?s={quote(ticker)}&region=US&lang=en-US"
+                res = requests.get(y_rss, headers={'User-Agent': 'Mozilla/5.0'}, timeout=5)
+                if res.status_code == 200:
+                    root = ET.fromstring(res.content)
+                    for item in root.findall('.//item')[:limit]:
+                        title = item.findtext('title', '').strip()
+                        link = item.findtext('link', '').strip()
+                        pub_raw = item.findtext('pubDate', '').strip()
+                        try:
+                            time_str = parsedate_to_datetime(pub_raw).astimezone(KST).strftime('%m-%d %H:%M')
+                        except Exception:
+                            time_str = ''
+                        if title and link:
+                            raw_items.append({'title': title, 'press': 'Yahoo Finance', 'time': time_str, 'link': link})
+            except Exception:
+                pass
+
+    # 3. 공통 보조: 위 API 결과가 부족할 때 Google News RSS 보충
+    if len(raw_items) < 3:
+        try:
+            q_str = f"{ticker} stock" if is_us else f"{stock_name} 주가"
+            hl_param = "hl=en-US&gl=US&ceid=US:en" if is_us else "hl=ko&gl=KR&ceid=KR:ko"
+            rss_url = f"https://news.google.com/rss/search?q={quote(q_str)}&{hl_param}"
+            res = requests.get(rss_url, headers={'User-Agent': 'Mozilla/5.0'}, timeout=5)
+            if res.status_code == 200:
+                root = ET.fromstring(res.content)
+                for item in root.findall('.//item')[:limit]:
+                    raw_title = item.findtext('title', '').strip()
+                    link = item.findtext('link', '').strip()
+                    pub_raw = item.findtext('pubDate', '').strip()
+                    title, press = raw_title.rsplit(' - ', 1) if ' - ' in raw_title else (raw_title, 'Google News')
+                    try:
+                        time_str = parsedate_to_datetime(pub_raw).astimezone(KST).strftime('%m-%d %H:%M')
+                    except Exception:
+                        time_str = ''
+                    if title and link:
+                        raw_items.append({'title': title, 'press': press, 'time': time_str, 'link': link})
+        except Exception:
+            pass
+
+    # 중복 기사 제거 및 호재/악재 점수 산출
+    seen_titles = set()
     articles = []
     pos_hits, neg_hits = 0, 0
 
-    try:
-        res = requests.get(rss_url, headers={'User-Agent': 'Mozilla/5.0'}, timeout=5)
-        if res.status_code == 200:
-            root = ET.fromstring(res.content)
-            for item in root.findall('.//item')[:limit]:
-                raw_title = item.findtext('title', '').strip()
-                link = item.findtext('link', '').strip()
-                pub_raw = item.findtext('pubDate', '').strip()
+    for item in raw_items:
+        clean_t = item['title'].replace('&quot;', '"').replace('&amp;', '&').replace('&#39;', "'")
+        if clean_t in seen_titles:
+            continue
+        seen_titles.add(clean_t)
 
-                if ' - ' in raw_title:
-                    title, press = raw_title.rsplit(' - ', 1)
-                else:
-                    title, press = raw_title, '언론사'
-
-                try:
-                    dt_kst = parsedate_to_datetime(pub_raw).astimezone(KST)
-                    time_str = dt_kst.strftime('%m-%d %H:%M')
-                except Exception:
-                    time_str = ''
-
-                lower_title = title.lower()
-                p_cnt = sum(1 for w in POS_WORDS if w in lower_title)
-                n_cnt = sum(1 for w in NEG_WORDS if w in lower_title)
-                pos_hits += p_cnt
-                neg_hits += n_cnt
-
-                tag = "호재" if p_cnt > n_cnt else ("악재" if n_cnt > p_cnt else "중립")
-                articles.append({'title': title, 'press': press, 'time': time_str, 'link': link, 'tag': tag})
-    except Exception:
-        pass
+        tag, p_cnt, n_cnt = classify_headline(clean_t)
+        pos_hits += p_cnt
+        neg_hits += n_cnt
+        articles.append({
+            'title': clean_t,
+            'press': item['press'],
+            'time': item['time'],
+            'link': item['link'],
+            'tag': tag
+        })
+        if len(articles) >= limit:
+            break
 
     total_hits = pos_hits + neg_hits
     sentiment_score = (pos_hits - neg_hits) / total_hits if total_hits > 0 else 0.0
@@ -220,32 +335,11 @@ def get_realtime_krx(code, fallback_close=0):
     p = int(fallback_close)
     return {'Name': code, 'Open': p, 'High': p, 'Low': p, 'Close': p, 'Volume': 0, 'source': '기준 종가', 'session': '마감'}
 
-@st.cache_data(ttl=86400)
-def resolve_naver_us_code(ticker):
-    """미국 티커(LAES 등)를 네이버 해외주식 코드(LAES.O 등)로 자동 매핑"""
-    headers = {'User-Agent': 'Mozilla/5.0'}
-    try:
-        url = f"https://ac.stock.naver.com/ac?q={quote(ticker)}&target=stock"
-        res = requests.get(url, headers=headers, timeout=4)
-        if res.status_code == 200:
-            items = res.json().get('items', [])
-            for item in items:
-                code = str(item.get('code', ''))
-                nation = str(item.get('nationCode', ''))
-                if nation == 'USA' and (code == ticker or code.startswith(f"{ticker}.")):
-                    return code
-    except Exception:
-        pass
-    return f"{ticker}.O"
-
 def get_realtime_us(ticker, fallback_close=0.0):
-    """1순위: 네이버 해외주식 실시간(프리·정규·애프터마켓) / 2순위: Yahoo 1분봉 장외시세"""
     headers = {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
         'Referer': 'https://m.stock.naver.com/'
     }
-
-    # 1순위: 네이버 해외주식 실시간 API (토스·국내 증권사와 동일한 프리마켓 체결가 제공)
     naver_code = resolve_naver_us_code(ticker)
     candidate_codes = [naver_code] if '.' in naver_code else [f"{ticker}.O", f"{ticker}.N", f"{ticker}.A", ticker]
     for code in dict.fromkeys(candidate_codes):
@@ -288,7 +382,6 @@ def get_realtime_us(ticker, fallback_close=0.0):
         except Exception:
             continue
 
-    # 2순위: Yahoo Finance query2 1분봉 장외시세 포함 조회
     try:
         url = f"https://query2.finance.yahoo.com/v8/finance/chart/{ticker}?interval=1m&range=1d&includePrePost=true"
         res = requests.get(url, headers=headers, timeout=4)
@@ -399,261 +492,4 @@ def build_cached_models(ticker, is_us, session_key, is_post_close_weekday, today
     df['High'] = np.where(df['High'] <= 0, df['Close'], df['High'])
     df['Low'] = np.where(df['Low'] <= 0, df['Close'], df['Low'])
 
-    today_ts = pd.Timestamp(today_str)
-    if is_post_close_weekday:
-        rt_close = get_realtime_us(ticker, df['Close'].iloc[-1]) if is_us else get_realtime_krx(ticker, df['Close'].iloc[-1])
-        df.loc[today_ts] = [rt_close['Open'], rt_close['High'], rt_close['Low'], rt_close['Close'], rt_close['Volume']]
-    else:
-        df = df[df.index < today_ts]
-
-    df = df.sort_index()
-
-    ma5 = df['Close'].rolling(5).mean()
-    ma20 = df['Close'].rolling(20).mean()
-    ma60 = df['Close'].rolling(60).mean()
-    std20 = df['Close'].rolling(20).std()
-
-    df['Disp_5'] = (df['Close'] / ma5) - 1.0
-    df['Disp_20'] = (df['Close'] / ma20) - 1.0
-    df['Disp_60'] = (df['Close'] / ma60) - 1.0
-    df['BB_Pos'] = (df['Close'] - ma20) / (2.0 * std20 + 1e-8)
-
-    delta = df['Close'].diff()
-    gain = delta.clip(lower=0).rolling(14).mean()
-    loss = (-delta.clip(upper=0)).rolling(14).mean().replace(0, np.nan)
-    df['RSI_14'] = 100.0 - (100.0 / (1.0 + gain / loss))
-
-    tr = np.maximum(
-        df['High'] - df['Low'],
-        np.maximum(abs(df['High'] - df['Close'].shift(1)), abs(df['Low'] - df['Close'].shift(1)))
-    )
-    df['ATR_Ratio'] = tr.rolling(14).mean() / df['Close']
-
-    df['Return_1d'] = df['Close'].pct_change(1)
-    df['Return_3d'] = df['Close'].pct_change(3)
-    df['Return_5d'] = df['Close'].pct_change(5)
-    df['Vol_Ratio'] = df['Volume'] / (df['Volume'].rolling(20).mean() + 1.0)
-    df['HL_Ratio'] = (df['High'] - df['Low']) / df['Close']
-    df['Body_Ratio'] = (df['Close'] - df['Open']) / df['Open']
-    df['Upper_Shadow'] = (df['High'] - np.maximum(df['Open'], df['Close'])) / df['Close']
-    df['Lower_Shadow'] = (np.minimum(df['Open'], df['Close']) - df['Low']) / df['Close']
-    df['DayOfWeek'] = df.index.dayofweek
-
-    macro_df = load_macro_features(is_us=is_us)
-    macro_cols = ['M1_Ret', 'M2_Ret', 'M3_Ret', 'M4_Ret'] if is_us else ['M1_Ret', 'M2_Ret', 'M3_Ret']
-
-    for col in macro_cols:
-        if col in macro_df.columns:
-            s = macro_df[col].shift(1) if is_us else macro_df[col]
-            df[col] = s.reindex(df.index).ffill().fillna(0.0)
-        else:
-            df[col] = 0.0
-
-    df['T_Open'] = (df['Open'].shift(-1) - df['Close']) / df['Close']
-    df['T_High'] = (df['High'].shift(-1) - df['Close']) / df['Close']
-    df['T_Low'] = (df['Low'].shift(-1) - df['Close']) / df['Close']
-    df['T_Close'] = (df['Close'].shift(-1) - df['Close']) / df['Close']
-    df = df.replace([np.inf, -np.inf], np.nan)
-
-    features = [
-        'Disp_5', 'Disp_20', 'Disp_60', 'BB_Pos', 'RSI_14', 'ATR_Ratio',
-        'Return_1d', 'Return_3d', 'Return_5d', 'Vol_Ratio',
-        'HL_Ratio', 'Body_Ratio', 'Upper_Shadow', 'Lower_Shadow', 'DayOfWeek'
-    ] + macro_cols
-
-    base_row = df[features].iloc[[-1]].fillna(0).copy()
-    for col in macro_cols:
-        if col in macro_df.columns and not macro_df[col].dropna().empty:
-            base_row[col] = float(macro_df[col].dropna().iloc[-1])
-
-    base_close = float(df['Close'].iloc[-1])
-    train_df = df.iloc[:-1].dropna(subset=features + ['T_Open', 'T_High', 'T_Low', 'T_Close'])
-
-    X = train_df[features]
-    sample_weights = np.linspace(0.4, 1.6, len(X))
-    split = int(len(X) * 0.85)
-
-    val_m = HistGradientBoostingRegressor(loss='absolute_error', max_depth=5, learning_rate=0.04, max_iter=200, early_stopping=True, random_state=42)
-    val_m.fit(X.iloc[:split], train_df['T_Close'].iloc[:split], sample_weight=sample_weights[:split])
-    mae_pct = mean_absolute_error(train_df['T_Close'].iloc[split:], val_m.predict(X.iloc[split:])) * 100
-
-    model_configs = {
-        'T_Open': HistGradientBoostingRegressor(loss='absolute_error', max_depth=5, learning_rate=0.04, max_iter=200, early_stopping=True, random_state=42),
-        'T_Close': HistGradientBoostingRegressor(loss='absolute_error', max_depth=5, learning_rate=0.04, max_iter=200, early_stopping=True, random_state=42),
-        'T_High': HistGradientBoostingRegressor(loss='quantile', quantile=0.82, max_depth=5, learning_rate=0.04, max_iter=200, early_stopping=True, random_state=42),
-        'T_Low': HistGradientBoostingRegressor(loss='quantile', quantile=0.18, max_depth=5, learning_rate=0.04, max_iter=200, early_stopping=True, random_state=42),
-    }
-
-    preds = {}
-    for col, model in model_configs.items():
-        model.fit(X, train_df[col], sample_weight=sample_weights)
-        preds[col] = float(model.predict(base_row)[0])
-
-    if is_us:
-        macro_summary = (
-            f"QQQ {float(base_row['M1_Ret'].iloc[0])*100:+.2f}%, "
-            f"SOXX {float(base_row['M2_Ret'].iloc[0])*100:+.2f}%, "
-            f"VIX {float(base_row['M3_Ret'].iloc[0])*100:+.2f}%"
-        )
-    else:
-        macro_summary = (
-            f"SOXX {float(base_row['M1_Ret'].iloc[0])*100:+.2f}%, "
-            f"QQQ {float(base_row['M2_Ret'].iloc[0])*100:+.2f}%, "
-            f"환율 {float(base_row['M3_Ret'].iloc[0])*100:+.2f}%"
-        )
-
-    return preds, base_close, mae_pct, macro_summary
-
-st.title("한·미 주식 AI 장 마감 예측기")
-
-market = st.radio("시장 선택", ["🇰🇷 국내주식 (KRX)", "🇺🇸 미국주식 (NASDAQ / NYSE)"], horizontal=True)
-is_us = "미국" in market
-
-if not is_us:
-    stock_map = load_krx_list()
-    labels = list(stock_map.keys())
-    default_idx = next((i for i, k in enumerate(labels) if "080220" in k), 0)
-    col_search, col_direct = st.columns([3, 1])
-    with col_search:
-        selected_label = st.selectbox("종목 검색 (이름 또는 코드)", labels, index=default_idx)
-    with col_direct:
-        custom_code = st.text_input("코드 직접입력", placeholder="예: 005930", max_chars=6).strip()
-    ticker = custom_code if (len(custom_code) == 6 and custom_code.isdigit()) else stock_map[selected_label]
-    selected_name_hint = selected_label.split(" (")[0] if not custom_code else ticker
-    show_krw = False
-else:
-    stock_map = load_us_list()
-    labels = list(stock_map.keys())
-    col_search, col_direct = st.columns([3, 1])
-    with col_search:
-        selected_label = st.selectbox("미국 종목 검색 (이름 또는 티커)", labels, index=0)
-    with col_direct:
-        custom_code = st.text_input("티커 직접입력", placeholder="예: NVDA", max_chars=10).strip().upper()
-    ticker = custom_code if custom_code else stock_map[selected_label]
-    selected_name_hint = selected_label.split(" (")[0] if not custom_code else ticker
-    show_krw = st.checkbox("달러($)를 한국돈(원)으로 자동 환산 표시", value=True)
-
-use_news_weight = st.checkbox("실시간 뉴스 호재/악재 점수 반영 (최대 ±1.2% 보정)", value=True)
-st.button("실시간 현재가 즉시 반영", type="primary", use_container_width=True)
-
-now_local, target_date, is_intraday, is_post_close_weekday, progress = get_session_info(is_us)
-session_key = f"{is_us}_{target_date}_{is_intraday}_{is_post_close_weekday}"
-
-result = build_cached_models(ticker, is_us, session_key, is_post_close_weekday, now_local.strftime('%Y-%m-%d'))
-if result is None:
-    st.warning(f"`{ticker}` 데이터를 불러올 수 없거나 상장 기간이 너무 짧습니다(80거래일 미만). 티커를 다시 확인해주세요.")
-    st.stop()
-
-preds, base_close, mae_pct, macro_summary = result
-usdkrw_rate = get_realtime_usdkrw() if (is_us and show_krw) else None
-
-rt = get_realtime_us(ticker, fallback_close=base_close) if is_us else get_realtime_krx(ticker, fallback_close=base_close)
-stock_title = rt['Name'] if rt['Name'] != ticker else selected_name_hint
-news_query = f"{ticker} 미국주식" if is_us else stock_title
-articles, news_score, pos_cnt, neg_cnt = fetch_realtime_news(news_query, limit=8)
-
-news_adj = (news_score * 0.012) if use_news_weight else 0.0
-is_premarket = is_us and (rt.get('session') == '프리마켓') and not is_intraday
-
-if is_intraday:
-    pred_open = rt['Open']
-    rem_ret = (preds['T_Close'] + news_adj) * (1.0 - progress)
-    pred_close = round_price(rt['Close'] * (1.0 + rem_ret), is_us)
-    pred_high = max(rt['High'], pred_open, pred_close, round_price(base_close * (1.0 + preds['T_High'] + max(0, news_adj)), is_us))
-    pred_low = min(rt['Low'], pred_open, pred_close, round_price(base_close * (1.0 + preds['T_Low'] + min(0, news_adj)), is_us))
-elif is_premarket:
-    pred_open = round_price(rt['Close'], True)
-    intraday_delta = (preds['T_Close'] - preds['T_Open']) + news_adj
-    pred_close = round_price(rt['Close'] * (1.0 + intraday_delta), True)
-    pred_high = max(pred_open, pred_close, round_price(rt['Close'] * (1.0 + max(0.0, preds['T_High'] - preds['T_Open']) + max(0, news_adj)), True))
-    pred_low = min(pred_open, pred_close, round_price(rt['Close'] * (1.0 + min(0.0, preds['T_Low'] - preds['T_Open']) + min(0, news_adj)), True))
-else:
-    pred_open = round_price(base_close * (1.0 + preds['T_Open'] + news_adj * 0.5), is_us)
-    pred_close = round_price(base_close * (1.0 + preds['T_Close'] + news_adj), is_us)
-    pred_high = max(pred_open, pred_close, round_price(base_close * (1.0 + preds['T_High'] + max(0, news_adj)), is_us))
-    pred_low = min(pred_open, pred_close, round_price(base_close * (1.0 + preds['T_Low'] + min(0, news_adj)), is_us))
-
-weights = [0.0, 0.25, 0.40, 0.50, 0.62, 0.78, 0.92, 1.0]
-if not is_us:
-    slots = ['09:00 (시가)', '10:00', '11:00', '12:00', '13:00', '14:00', '15:00', '15:30 (마감)']
-    close_label = f"{target_date.strftime('%Y-%m-%d')} 15:30 KST 장 마감"
-else:
-    us_times = [time(9, 30), time(10, 30), time(11, 30), time(12, 30), time(13, 30), time(14, 30), time(15, 30), time(16, 0)]
-    slots = []
-    for idx, st_t in enumerate(us_times):
-        dt_et = datetime.combine(target_date, st_t, tzinfo=ET)
-        dt_kst = dt_et.astimezone(KST)
-        tag = " (개장)" if idx == 0 else (" (마감)" if idx == len(us_times) - 1 else "")
-        slots.append(f"{st_t.strftime('%H:%M')} ET / 한국 {dt_kst.strftime('%H:%M')}{tag}")
-    close_kst = datetime.combine(target_date, time(16, 0), tzinfo=ET).astimezone(KST)
-    close_label = f"{target_date.strftime('%Y-%m-%d')} 16:00 ET (한국 {close_kst.strftime('%m-%d %H:%M')}) 장 마감"
-
-start_p = rt['Close'] if is_intraday else pred_open
-rows = []
-valid_short_labels, valid_prices = [], []
-
-for s, w in zip(slots, weights):
-    if is_intraday and w < progress:
-        continue
-    adj_w = (w - progress) / max(1e-6, (1.0 - progress)) if is_intraday else w
-    p = round_price(start_p + (pred_close - start_p) * adj_w, is_us)
-    valid_short_labels.append(s.split()[0])
-    valid_prices.append(p)
-    rows.append({"시간대": s, "예상 주가": fmt_price(p, is_us, usdkrw_rate), "기준가 대비": f"{((p - base_close)/base_close)*100:+.2f}%"})
-
-now_vs_prev_pct = ((rt['Close'] - base_close) / base_close) * 100
-total_ret_pct = ((pred_close - base_close) / base_close) * 100
-now_kst_str = datetime.now(KST).strftime('%Y-%m-%d %H:%M:%S')
-fx_caption = f" | 적용 환율: 1달러 = {usdkrw_rate:,.2f}원" if usdkrw_rate else ""
-
-st.subheader(f"[{stock_title} ({ticker})] 목표: {close_label}")
-st.caption(f"조회: {now_kst_str} KST ({rt['source']}){fx_caption} | {macro_summary}")
-
-r1_c1, r1_c2 = st.columns(2)
-r2_c1, r2_c2 = st.columns(2)
-
-if usdkrw_rate:
-    now_krw = int(round(rt['Close'] * usdkrw_rate, -1))
-    pred_krw = int(round(pred_close * usdkrw_rate, -1))
-    low_krw = int(round(pred_low * usdkrw_rate, -1))
-    high_krw = int(round(pred_high * usdkrw_rate, -1))
-
-    r1_c1.metric(f"현재가 ({rt.get('session', '실시간')})", fmt_price(rt['Close'], True), f"{now_vs_prev_pct:+.2f}% · {now_krw:,}원 (전일 {fmt_price(base_close, True)})")
-    r1_c2.metric("장 마감 예측가", fmt_price(pred_close, True), f"{total_ret_pct:+.2f}% ({pred_krw:,}원)")
-    r2_c1.metric("신뢰 변동 범위", f"{fmt_price(pred_low, True)} ~ {fmt_price(pred_high, True)}", f"{low_krw:,}~{high_krw:,}원 (±{mae_pct:.2f}%)")
-else:
-    r1_c1.metric("기준 종가 / 현재가", fmt_price(rt['Close'], is_us), f"{now_vs_prev_pct:+.2f}% (기준 {fmt_price(base_close, is_us)})")
-    r1_c2.metric("장 마감 예측가", fmt_price(pred_close, is_us), f"{total_ret_pct:+.2f}%")
-    r2_c1.metric("신뢰 변동 범위", f"{fmt_price(pred_low, is_us)} ~ {fmt_price(pred_high, is_us)}", f"검증 오차 ±{mae_pct:.2f}%")
-
-news_label = "호재 우세" if news_score > 0.1 else ("악재 우세" if news_score < -0.1 else "중립")
-r2_c2.metric("실시간 뉴스 심리", news_label, f"호재 {pos_cnt} / 악재 {neg_cnt}")
-
-st.table(pd.DataFrame(rows))
-
-fig, ax = plt.subplots(figsize=(8, 4))
-x_labels = ['Prev Close'] + valid_short_labels
-y_vals = [base_close] + valid_prices
-x_idx = np.arange(len(x_labels))
-
-ax.plot(x_idx, y_vals, marker='o', color='#1f6feb', linewidth=2)
-ax.fill_between(x_idx[1:], pred_low, pred_high, color='#1f6feb', alpha=0.12)
-ax.axhline(base_close, color='gray', linestyle=':', linewidth=1)
-for idx, val in enumerate(y_vals):
-    lbl = f"${val:,.2f}" if is_us else f"{int(val):,}"
-    ax.annotate(lbl, (idx, val), textcoords="offset points", xytext=(0, 8), ha='center', fontsize=8)
-ax.set_xticks(x_idx)
-ax.set_xticklabels(x_labels, rotation=25)
-ax.set_title(f"{ticker} - Forecast Until {target_date.strftime('%Y-%m-%d')} Close")
-ax.grid(True, alpha=0.3)
-plt.tight_layout()
-st.pyplot(fig)
-
-st.divider()
-st.subheader(f"실시간 {ticker} 관련 최신 뉴스")
-if articles:
-    for art in articles:
-        badge = "🟢 [호재]" if art['tag'] == "호재" else ("🔴 [악재]" if art['tag'] == "악재" else "⚪ [중립]")
-        st.markdown(f"- {badge} [{art['title']}]({art['link']}) `({art['press']} · {art['time']})`")
-else:
-    st.info("현재 불러올 수 있는 최신 뉴스가 없습니다.")
+    today_ts = pd.
