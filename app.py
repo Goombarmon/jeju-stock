@@ -528,16 +528,6 @@ else:
 news_label = "호재 우세" if news_score > 0.1 else ("악재 우세" if news_score < -0.1 else "중립")
 r2_c2.metric("실시간 뉴스 심리", news_label, f"호재 {pos_cnt} / 악재 {neg_cnt}")
 
-if usdkrw_rate:
-    low_krw = int(round(pred_low * usdkrw_rate, -1))
-    high_krw = int(round(pred_high * usdkrw_rate, -1))
-    c3.metric("신뢰 변동 범위", f"{fmt_price(pred_low, True)}~{fmt_price(pred_high, True)}", f"{low_krw:,}~{high_krw:,}원 (±{mae_pct:.2f}%)")
-else:
-    c3.metric("신뢰 변동 범위", f"{fmt_price(pred_low, is_us)}~{fmt_price(pred_high, is_us)}", f"검증 오차 ±{mae_pct:.2f}%")
-
-news_label = "호재 우세" if news_score > 0.1 else ("악재 우세" if news_score < -0.1 else "중립")
-c4.metric("실시간 뉴스 심리", news_label, f"호재 {pos_cnt} / 악재 {neg_cnt}")
-
 st.table(pd.DataFrame(rows))
 
 fig, ax = plt.subplots(figsize=(8, 4))
