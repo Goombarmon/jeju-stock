@@ -170,7 +170,6 @@ def classify_headline(title):
     return tag, p_cnt, n_cnt
 
 def fetch_realtime_news(ticker, stock_name, is_us=False, limit=8):
-    """국내(네이버 종목뉴스 API) / 미국(네이버 해외뉴스 API + Yahoo RSS + Google RSS 다중 수집)"""
     headers = {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
         'Referer': 'https://m.stock.naver.com/'
@@ -178,7 +177,6 @@ def fetch_realtime_news(ticker, stock_name, is_us=False, limit=8):
     raw_items = []
 
     if not is_us:
-        # 1. 국내주식: 네이버 증권 종목 전용 뉴스 API
         try:
             url = f"https://m.stock.naver.com/api/news/stock/{ticker}?pageSize={limit}&page=1"
             res = requests.get(url, headers=headers, timeout=5)
@@ -203,7 +201,6 @@ def fetch_realtime_news(ticker, stock_name, is_us=False, limit=8):
         except Exception:
             pass
     else:
-        # 1. 미국주식 1순위: 네이버 해외주식 종목 뉴스 API (한글 기사)
         naver_code = resolve_naver_us_code(ticker)
         for code in dict.fromkeys([naver_code, f"{ticker}.O", f"{ticker}.N", ticker]):
             if len(raw_items) >= limit:
@@ -232,7 +229,6 @@ def fetch_realtime_news(ticker, stock_name, is_us=False, limit=8):
             except Exception:
                 continue
 
-        # 2. 미국주식 2순위: Yahoo Finance 티커 전용 RSS (영문 최신 속보)
         if len(raw_items) < limit:
             try:
                 y_rss = f"https://feeds.finance.yahoo.com/rss/2.0/headline?s={quote(ticker)}&region=US&lang=en-US"
@@ -252,7 +248,6 @@ def fetch_realtime_news(ticker, stock_name, is_us=False, limit=8):
             except Exception:
                 pass
 
-    # 3. 공통 보조: 위 API 결과가 부족할 때 Google News RSS 보충
     if len(raw_items) < 3:
         try:
             q_str = f"{ticker} stock" if is_us else f"{stock_name} 주가"
@@ -265,7 +260,7 @@ def fetch_realtime_news(ticker, stock_name, is_us=False, limit=8):
                     raw_title = item.findtext('title', '').strip()
                     link = item.findtext('link', '').strip()
                     pub_raw = item.findtext('pubDate', '').strip()
-                    title, press = raw_title.rsplit(' - ', 1) if ' - ' in raw_title else (raw_title, 'Google News')
+                    title, press = raw_title.rsplit(' - ', 1) if ' - ', 1 in raw_title else (raw_title, 'Google News')
                     try:
                         time_str = parsedate_to_datetime(pub_raw).astimezone(KST).strftime('%m-%d %H:%M')
                     except Exception:
@@ -275,7 +270,6 @@ def fetch_realtime_news(ticker, stock_name, is_us=False, limit=8):
         except Exception:
             pass
 
-    # 중복 기사 제거 및 호재/악재 점수 산출
     seen_titles = set()
     articles = []
     pos_hits, neg_hits = 0, 0
@@ -342,6 +336,8 @@ def get_realtime_us(ticker, fallback_close=0.0):
     }
     naver_code = resolve_naver_us_code(ticker)
     candidate_codes = [naver_code] if '.' in naver_code else [f"{ticker}.O", f"{ticker}.N", f"{ticker}.A", ticker]
+    now_et_t = datetime.now(ET).time()
+
     for code in dict.fromkeys(candidate_codes):
         try:
             url = f"https://api.stock.naver.com/stock/{code}/basic"
@@ -356,7 +352,11 @@ def get_realtime_us(ticker, fallback_close=0.0):
 
                 if over_p > 0 and over_status in ('PRE', 'AFTER', 'OPEN'):
                     now_p = over_p
-                    session_tag = '프리마켓' if over_status == 'PRE' else '애프터마켓'
+                    # 미국 동부시간 04:00~09:30 사이는 무조건 프리마켓으로 표기
+                    if over_status == 'PRE' or (time(4, 0) <= now_et_t < time(9, 30)):
+                        session_tag = '프리마켓'
+                    else:
+                        session_tag = '애프터마켓'
                 elif reg_p > 0:
                     now_p = reg_p
                     session_tag = '정규장' if market_status == 'OPEN' else '정규장 종가'
@@ -397,7 +397,7 @@ def get_realtime_us(ticker, fallback_close=0.0):
 
                 if market_state != 'REGULAR' and latest_bar_p > 0 and abs(latest_bar_p - reg_p) > 1e-4:
                     now_p = latest_bar_p
-                    session_tag = '프리마켓' if 'PRE' in market_state else '애프터마켓'
+                    session_tag = '프리마켓' if ('PRE' in market_state or time(4, 0) <= now_et_t < time(9, 30)) else '애프터마켓'
                 else:
                     now_p = reg_p if reg_p > 0 else latest_bar_p
                     session_tag = '정규장' if market_state == 'REGULAR' else '정규장 종가'
@@ -645,7 +645,8 @@ stock_title = rt['Name'] if rt['Name'] != ticker else selected_name_hint
 articles, news_score, pos_cnt, neg_cnt = fetch_realtime_news(ticker, stock_title, is_us=is_us, limit=8)
 
 news_adj = (news_score * 0.012) if use_news_weight else 0.0
-is_premarket = is_us and (rt.get('session') == '프리마켓') and not is_intraday
+# 정규장 외 시간(프리·애프터마켓)에서 현재 체결가가 전일 종가와 다르면 현재 체결가를 개장 시가 기준으로 사용
+has_extended_quote = is_us and (not is_intraday) and (rt['Close'] > 0) and (abs(rt['Close'] - base_close) > 1e-4)
 
 if is_intraday:
     pred_open = rt['Open']
@@ -653,7 +654,7 @@ if is_intraday:
     pred_close = round_price(rt['Close'] * (1.0 + rem_ret), is_us)
     pred_high = max(rt['High'], pred_open, pred_close, round_price(base_close * (1.0 + preds['T_High'] + max(0, news_adj)), is_us))
     pred_low = min(rt['Low'], pred_open, pred_close, round_price(base_close * (1.0 + preds['T_Low'] + min(0, news_adj)), is_us))
-elif is_premarket:
+elif has_extended_quote:
     pred_open = round_price(rt['Close'], True)
     intraday_delta = (preds['T_Close'] - preds['T_Open']) + news_adj
     pred_close = round_price(rt['Close'] * (1.0 + intraday_delta), True)
