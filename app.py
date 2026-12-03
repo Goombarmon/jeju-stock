@@ -1,4 +1,5 @@
 import streamlit as st
+import streamlit.components.v1 as components
 import FinanceDataReader as fdr
 import pandas as pd
 import numpy as np
@@ -220,7 +221,6 @@ def fetch_realtime_news(ticker, stock_name, is_us=False, limit=8):
     raw_items = []
 
     if not is_us:
-        # 1. 국내주식: 네이버 종목 전용 뉴스 API
         try:
             url = f"https://m.stock.naver.com/api/news/stock/{ticker}?pageSize={limit}&page=1"
             res = requests.get(url, headers=naver_headers, timeout=5)
@@ -229,7 +229,6 @@ def fetch_realtime_news(ticker, stock_name, is_us=False, limit=8):
         except Exception:
             pass
     else:
-        # 1. 미국주식 1순위: 네이버 해외주식 뉴스 API (한글 번역/국내 속보)
         naver_code = resolve_naver_us_code(ticker)
         for code in dict.fromkeys([naver_code, f"{ticker}.O", f"{ticker}.N"]):
             if len(raw_items) >= limit:
@@ -248,7 +247,6 @@ def fetch_realtime_news(ticker, stock_name, is_us=False, limit=8):
                 except Exception:
                     continue
 
-        # 2. 미국주식 2순위: Yahoo Finance 공식 Search JSON API (RSS 대체, 전 종목 영문 속보)
         if len(raw_items) < limit:
             clean_company = stock_name.replace('Corp.', '').replace('Corp', '').replace('Inc.', '').replace('Inc', '').strip()
             search_queries = list(dict.fromkeys([q for q in [ticker, clean_company] if q]))
@@ -278,7 +276,6 @@ def fetch_realtime_news(ticker, stock_name, is_us=False, limit=8):
                     except Exception:
                         continue
 
-    # 3. 공통 보조 백업: Google News RSS
     if len(raw_items) < 3:
         try:
             q_str = f"{ticker} stock" if is_us else f"{stock_name} 주가"
@@ -367,7 +364,9 @@ def get_realtime_us(ticker, fallback_close=0.0):
     }
     naver_code = resolve_naver_us_code(ticker)
     candidate_codes = [naver_code] if '.' in naver_code else [f"{ticker}.O", f"{ticker}.N", f"{ticker}.A", ticker]
-    now_et_t = datetime.now(ET).time()
+    now_et = datetime.now(ET)
+    now_et_t = now_et.time()
+    is_regular_clock = (now_et.weekday() < 5) and (time(9, 30) <= now_et_t < time(16, 0))
 
     for code in dict.fromkeys(candidate_codes):
         try:
@@ -381,29 +380,34 @@ def get_realtime_us(ticker, fallback_close=0.0):
                 over_status = str(over_info.get('overMarketStatus') or '').upper()
                 market_status = str(data.get('marketStatus') or '').upper()
 
-                if over_p > 0 and over_status in ('PRE', 'AFTER', 'OPEN'):
+                if is_regular_clock:
+                    # 정규장 개장 직후(09:30 ET~)에는 정규장 실시간 체결가 우선, 미반영 시 프리마켓 최종가 연결
+                    now_p = reg_p if (market_status == 'OPEN' and reg_p > 0) else (over_p if over_p > 0 else reg_p)
+                    session_tag = '정규장'
+                elif over_p > 0 and over_status in ('PRE', 'AFTER', 'OPEN'):
                     now_p = over_p
-                    if over_status == 'PRE' or (time(4, 0) <= now_et_t < time(9, 30)):
-                        session_tag = '프리마켓'
-                    else:
-                        session_tag = '애프터마켓'
+                    session_tag = '프리마켓' if (over_status == 'PRE' or time(4, 0) <= now_et_t < time(9, 30)) else '애프터마켓'
                 elif reg_p > 0:
                     now_p = reg_p
                     session_tag = '정규장' if market_status == 'OPEN' else '정규장 종가'
                 else:
                     continue
 
+                if now_p <= 0:
+                    continue
+
                 name = data.get('stockNameEng') or data.get('stockName') or ticker
-                open_p = parse_float_safe(data.get('openPrice'), now_p) or now_p
+                raw_open = parse_float_safe(data.get('openPrice'), 0.0)
+                open_p = raw_open if (session_tag == '정규장' and raw_open > 0) else now_p
                 high_p = parse_float_safe(data.get('highPrice'), now_p) or now_p
                 low_p = parse_float_safe(data.get('lowPrice'), now_p) or now_p
                 vol = int(parse_float_safe(data.get('accumulatedTradingVolume'), 0))
 
                 return {
                     'Name': name,
-                    'Open': open_p if session_tag == '정규장' else now_p,
-                    'High': max(high_p, now_p) if session_tag == '정규장' else now_p,
-                    'Low': min(low_p, now_p) if (session_tag == '정규장' and low_p > 0) else now_p,
+                    'Open': open_p,
+                    'High': max(high_p, now_p, open_p) if session_tag == '정규장' else now_p,
+                    'Low': min(low_p, now_p, open_p) if (session_tag == '정규장' and low_p > 0) else now_p,
                     'Close': now_p,
                     'Volume': vol,
                     'source': f'실시간 {session_tag}',
@@ -421,23 +425,30 @@ def get_realtime_us(ticker, fallback_close=0.0):
                 meta = result[0].get('meta', {})
                 market_state = str(meta.get('marketState') or '').upper()
                 reg_p = parse_float_safe(meta.get('regularMarketPrice'))
+                raw_open = parse_float_safe(meta.get('regularMarketOpen'), 0.0)
                 closes = result[0].get('indicators', {}).get('quote', [{}])[0].get('close', [])
                 valid_closes = [float(c) for c in closes if c is not None and c > 0]
                 latest_bar_p = valid_closes[-1] if valid_closes else 0.0
 
-                if market_state != 'REGULAR' and latest_bar_p > 0 and abs(latest_bar_p - reg_p) > 1e-4:
+                if is_regular_clock or market_state == 'REGULAR':
+                    now_p = reg_p if reg_p > 0 else latest_bar_p
+                    open_p = raw_open if raw_open > 0 else now_p
+                    session_tag = '정규장'
+                elif latest_bar_p > 0 and abs(latest_bar_p - reg_p) > 1e-4:
                     now_p = latest_bar_p
+                    open_p = now_p
                     session_tag = '프리마켓' if ('PRE' in market_state or time(4, 0) <= now_et_t < time(9, 30)) else '애프터마켓'
                 else:
                     now_p = reg_p if reg_p > 0 else latest_bar_p
-                    session_tag = '정규장' if market_state == 'REGULAR' else '정규장 종가'
+                    open_p = now_p
+                    session_tag = '정규장 종가'
 
                 if now_p > 0:
                     return {
                         'Name': meta.get('shortName') or ticker,
-                        'Open': now_p,
-                        'High': now_p,
-                        'Low': now_p,
+                        'Open': open_p,
+                        'High': max(now_p, open_p),
+                        'Low': min(now_p, open_p),
                         'Close': now_p,
                         'Volume': int(meta.get('regularMarketVolume') or 0),
                         'source': f'Yahoo {session_tag}',
@@ -471,12 +482,13 @@ def get_session_info(is_us):
     is_post_close_weekday = (d.weekday() < 5) and (t >= close_t)
 
     if is_intraday:
-        elapsed_min = (now_local.hour * 60 + now_local.minute) - (open_t.hour * 60 + open_t.minute)
-        progress = float(np.clip(elapsed_min / 390.0, 0.0, 1.0))
+        elapsed_sec = (now_local.hour * 3600 + now_local.minute * 60 + now_local.second) - (open_t.hour * 3600 + open_t.minute * 60)
+        progress = float(np.clip(elapsed_sec / (390.0 * 60.0), 0.0, 1.0))
     else:
+        elapsed_sec = -1
         progress = 0.0
 
-    return now_local, target_date, is_intraday, is_post_close_weekday, progress
+    return now_local, target_date, is_intraday, is_post_close_weekday, progress, elapsed_sec
 
 def round_price(price, is_us):
     if is_us:
@@ -629,7 +641,14 @@ def build_cached_models(ticker, is_us, session_key, is_post_close_weekday, today
 
 st.title("한·미 주식 AI 장 마감 예측기")
 
-market = st.radio("시장 선택", ["🇰🇷 국내주식 (KRX)", "🇺🇸 미국주식 (NASDAQ / NYSE)"], horizontal=True)
+now_kst_init = datetime.now(KST)
+default_market_idx = 1 if (now_kst_init.hour >= 18 or now_kst_init.hour < 8) else 0
+market = st.radio(
+    "시장 선택",
+    ["🇰🇷 국내주식 (KRX)", "🇺🇸 미국주식 (NASDAQ / NYSE)"],
+    index=default_market_idx,
+    horizontal=True
+)
 is_us = "미국" in market
 
 if not is_us:
@@ -644,6 +663,7 @@ if not is_us:
     ticker = custom_code if (len(custom_code) == 6 and custom_code.isdigit()) else stock_map[selected_label]
     selected_name_hint = selected_label.split(" (")[0] if not custom_code else ticker
     show_krw = False
+    auto_open_predict = False
 else:
     stock_map = load_us_list()
     labels = list(stock_map.keys())
@@ -654,13 +674,67 @@ else:
         custom_code = st.text_input("티커 직접입력", placeholder="예: NVDA", max_chars=10).strip().upper()
     ticker = custom_code if custom_code else stock_map[selected_label]
     selected_name_hint = selected_label.split(" (")[0] if not custom_code else ticker
-    show_krw = st.checkbox("달러($)를 한국돈(원)으로 자동 환산 표시", value=True)
+    c_opt1, c_opt2 = st.columns(2)
+    with c_opt1:
+        show_krw = st.checkbox("달러($)를 한국돈(원)으로 자동 환산 표시", value=True)
+    with c_opt2:
+        auto_open_predict = st.checkbox("미장 개장 정각(09:30 ET) 자동 예측 시작", value=True)
 
 use_news_weight = st.checkbox("실시간 뉴스 호재/악재 점수 반영 (최대 ±1.2% 보정)", value=True)
 st.button("실시간 현재가 · 뉴스 즉시 반영", type="primary", use_container_width=True)
 
-now_local, target_date, is_intraday, is_post_close_weekday, progress = get_session_info(is_us)
-session_key = f"{is_us}_{target_date}_{is_intraday}_{is_post_close_weekday}"
+now_local, target_date, is_intraday, is_post_close_weekday, progress, elapsed_sec = get_session_info(is_us)
+# 개장 정각에 모델 재학습 지연이 없도록 장중 전환 여부와 무관하게 모델 캐시 유지
+session_key = f"{is_us}_{target_date}_{is_post_close_weekday}"
+
+if is_us and auto_open_predict:
+    open_dt_et = datetime.combine(target_date, time(9, 30), tzinfo=ET)
+    open_dt_kst = open_dt_et.astimezone(KST)
+    sec_to_open = (open_dt_et - now_local).total_seconds()
+
+    if 0 < sec_to_open <= 21600:
+        wait_ms = int((sec_to_open + 1.5) * 1000)
+        components.html(
+            f"""
+            <div style="padding:10px 14px;border-radius:8px;background:#eef6ff;border:1px solid #b6d4fe;color:#084298;font-size:14px;font-family:sans-serif;">
+                ⏰ 미국 정규장 개장(한국 <b>{open_dt_kst.strftime('%H:%M')}</b>)까지 <b id="us_cd">--:--:--</b> 남음 — 개장 정각에 자동으로 시가 반영 예측이 실행됩니다.
+            </div>
+            <script>
+                let rem = {int(sec_to_open)};
+                function fmt(s) {{
+                    const h = String(Math.floor(s / 3600)).padStart(2, '0');
+                    const m = String(Math.floor((s % 3600) / 60)).padStart(2, '0');
+                    const sec = String(Math.max(0, s % 60)).padStart(2, '0');
+                    return h + ':' + m + ':' + sec;
+                }}
+                document.getElementById('us_cd').innerText = fmt(rem);
+                setInterval(() => {{
+                    if (rem > 0) rem -= 1;
+                    document.getElementById('us_cd').innerText = fmt(rem);
+                }}, 1000);
+                setTimeout(() => {{
+                    const btn = window.parent.document.querySelector('button[kind="primary"]');
+                    if (btn) btn.click();
+                }}, {wait_ms});
+            </script>
+            """,
+            height=54,
+        )
+    elif is_intraday and 0 <= elapsed_sec <= 15:
+        sync_key = f"open_synced_{ticker}_{target_date}"
+        if not st.session_state.get(sync_key):
+            st.session_state[sync_key] = True
+            components.html(
+                """
+                <script>
+                    setTimeout(() => {
+                        const btn = window.parent.document.querySelector('button[kind="primary"]');
+                        if (btn) btn.click();
+                    }, 12000);
+                </script>
+                """,
+                height=0,
+            )
 
 result = build_cached_models(ticker, is_us, session_key, is_post_close_weekday, now_local.strftime('%Y-%m-%d'))
 if result is None:
@@ -678,11 +752,15 @@ news_adj = (news_score * 0.012) if use_news_weight else 0.0
 has_extended_quote = is_us and (not is_intraday) and (rt['Close'] > 0) and (abs(rt['Close'] - base_close) > 1e-4)
 
 if is_intraday:
-    pred_open = rt['Open']
-    rem_ret = (preds['T_Close'] + news_adj) * (1.0 - progress)
+    # 정규장 개장 이후에는 실제 개장 시가(rt['Open'])를 기준으로 장중 잔여 변동률을 계산
+    pred_open = round_price(rt['Open'] if rt['Open'] > 0 else rt['Close'], is_us)
+    intraday_ret = (preds['T_Close'] - preds['T_Open']) + news_adj
+    rem_ret = intraday_ret * (1.0 - progress)
     pred_close = round_price(rt['Close'] * (1.0 + rem_ret), is_us)
-    pred_high = max(rt['High'], pred_open, pred_close, round_price(base_close * (1.0 + preds['T_High'] + max(0, news_adj)), is_us))
-    pred_low = min(rt['Low'], pred_open, pred_close, round_price(base_close * (1.0 + preds['T_Low'] + min(0, news_adj)), is_us))
+    up_margin = max(0.005, preds['T_High'] - preds['T_Open']) + max(0.0, news_adj)
+    down_margin = min(-0.005, preds['T_Low'] - preds['T_Open']) + min(0.0, news_adj)
+    pred_high = max(rt['High'], pred_open, pred_close, round_price(pred_open * (1.0 + up_margin), is_us))
+    pred_low = min(rt['Low'], pred_open, pred_close, round_price(pred_open * (1.0 + down_margin), is_us))
 elif has_extended_quote:
     pred_open = round_price(rt['Close'], True)
     intraday_delta = (preds['T_Close'] - preds['T_Open']) + news_adj
@@ -740,7 +818,8 @@ if usdkrw_rate:
     low_krw = int(round(pred_low * usdkrw_rate, -1))
     high_krw = int(round(pred_high * usdkrw_rate, -1))
 
-    r1_c1.metric(f"현재가 ({rt.get('session', '실시간')})", fmt_price(rt['Close'], True), f"{now_vs_prev_pct:+.2f}% · {now_krw:,}원 (전일 {fmt_price(base_close, True)})")
+    open_sub = f"개장시가 {fmt_price(pred_open, True)}" if is_intraday else f"전일 {fmt_price(base_close, True)}"
+    r1_c1.metric(f"현재가 ({rt.get('session', '실시간')})", fmt_price(rt['Close'], True), f"{now_vs_prev_pct:+.2f}% · {now_krw:,}원 ({open_sub})")
     r1_c2.metric("장 마감 예측가", fmt_price(pred_close, True), f"{total_ret_pct:+.2f}% ({pred_krw:,}원)")
     r2_c1.metric("신뢰 변동 범위", f"{fmt_price(pred_low, True)} ~ {fmt_price(pred_high, True)}", f"{low_krw:,}~{high_krw:,}원 (±{mae_pct:.2f}%)")
 else:
