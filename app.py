@@ -1,6 +1,5 @@
 import streamlit as st
 import streamlit.components.v1 as components
-import FinanceDataReader as fdr
 import pandas as pd
 import numpy as np
 import requests
@@ -45,72 +44,53 @@ NEG_WORDS = [
     'fall', 'decline', 'cut', 'loss', 'warn', 'delay', 'investigation', 'sell', 'dilution'
 ]
 
-SCAN_KRX_UNIVERSE = {
+KRX_UNIVERSE = {
     "삼성전자": "005930", "SK하이닉스": "000660", "LG에너지솔루션": "373220",
     "삼성바이오로직스": "207940", "현대차": "005380", "기아": "000270",
     "셀트리온": "068270", "KB금융": "105560", "신한지주": "055550",
+    "하나금융지주": "086790", "메리츠금융지주": "138040", "삼성물산": "028260",
     "NAVER": "035420", "카카오": "035720", "POSCO홀딩스": "005490",
-    "삼성SDI": "006400", "LG화학": "051910", "현대모비스": "012330",
-    "한화에어로스페이스": "012450", "현대로템": "064350", "LIG넥스원": "079550",
-    "HD현대중공업": "329180", "한화오션": "042660", "두산에너빌리티": "034020",
-    "HD현대일렉트릭": "267260", "알테오젠": "196170", "에코프로비엠": "247540",
+    "포스코퓨처엠": "003670", "삼성SDI": "006400", "LG화학": "051910",
+    "현대모비스": "012330", "한화에어로스페이스": "012450", "현대로템": "064350",
+    "LIG넥스원": "079550", "한국항공우주": "047810", "한화시스템": "272210",
+    "HD현대중공업": "329180", "한화오션": "042660", "HD한국조선해양": "009540",
+    "두산에너빌리티": "034020", "HD현대일렉트릭": "267260", "효성중공업": "298040",
+    "LS ELECTRIC": "010120", "알테오젠": "196170", "에코프로비엠": "247540",
+    "에코프로": "086520", "HLB": "028300", "리가켐바이오": "141080",
+    "삼천당제약": "000250", "유한양행": "000100", "한미약품": "128940",
     "한미반도체": "042700", "리노공업": "058470", "이수페타시스": "007660",
-    "제주반도체": "080220", "삼성전기": "009150", "크래프톤": "259960"
+    "제주반도체": "080220", "테크윙": "089030", "HPSP": "403870",
+    "주성엔지니어링": "036930", "가온칩스": "399720", "하나마이크론": "067310",
+    "삼성전기": "009150", "LG이노텍": "011070", "LG전자": "066570",
+    "크래프톤": "259960", "하이브": "352820", "대한항공": "003490",
+    "HMM": "011200", "고려아연": "010130", "아모레퍼시픽": "090430",
+    "삼양식품": "003230", "한컴위드": "054920", "레인보우로보틱스": "277810"
 }
 
-SCAN_US_UNIVERSE = {
-    "NVIDIA": "NVDA", "Apple": "AAPL", "Microsoft": "MSFT", "Amazon": "AMZN",
-    "Alphabet": "GOOGL", "Meta": "META", "Tesla": "TSLA", "Broadcom": "AVGO",
-    "AMD": "AMD", "TSMC": "TSM", "Micron": "MU", "Qualcomm": "QCOM",
-    "ARM": "ARM", "ASML": "ASML", "Intel": "INTC", "Palantir": "PLTR",
-    "Oracle": "ORCL", "Netflix": "NFLX", "Coinbase": "COIN", "MicroStrategy": "MSTR",
-    "IonQ": "IONQ", "SEALSQ": "LAES", "Rocket Lab": "RKLB", "GE Vernova": "GEV",
-    "Vistra": "VST", "Eli Lilly": "LLY", "SOXL (반도체3배)": "SOXL",
-    "TQQQ (나스닥3배)": "TQQQ", "QQQ (나스닥100)": "QQQ", "SPY (S&P500)": "SPY"
+US_UNIVERSE = {
+    "NVIDIA 엔비디아": "NVDA", "Apple 애플": "AAPL", "Microsoft 마이크로소프트": "MSFT",
+    "Amazon 아마존": "AMZN", "Alphabet 구글": "GOOGL", "Meta 메타": "META",
+    "Tesla 테슬라": "TSLA", "Broadcom 브로드컴": "AVGO", "AMD": "AMD",
+    "TSMC": "TSM", "Micron 마이크론": "MU", "Qualcomm 퀄컴": "QCOM",
+    "ARM": "ARM", "ASML": "ASML", "Intel 인텔": "INTC",
+    "Applied Materials": "AMAT", "Lam Research": "LRCX", "Super Micro": "SMCI",
+    "Palantir 팔란티어": "PLTR", "Oracle 오라클": "ORCL", "Salesforce": "CRM",
+    "ServiceNow": "NOW", "CrowdStrike": "CRWD", "Palo Alto Networks": "PANW",
+    "Netflix 넷플릭스": "NFLX", "Coinbase 코인베이스": "COIN", "MicroStrategy": "MSTR",
+    "Robinhood": "HOOD", "IonQ 아이온큐": "IONQ", "Rigetti 리게티": "RGTI",
+    "D-Wave Quantum": "QBTS", "SEALSQ 실스크": "LAES", "Rocket Lab": "RKLB",
+    "AST SpaceMobile": "ASTS", "Intuitive Machines": "LUNR", "GE Vernova": "GEV",
+    "Vistra 비스트라": "VST", "Constellation Energy": "CEG", "Oklo 오클로": "OKLO",
+    "NuScale Power": "SMR", "Eli Lilly 일라이릴리": "LLY", "Novo Nordisk": "NVO",
+    "UnitedHealth": "UNH", "JPMorgan": "JPM", "Bank of America": "BAC",
+    "Visa": "V", "Mastercard": "MA", "Walmart": "WMT",
+    "Costco 코스트코": "COST", "Exxon Mobil": "XOM", "Chevron": "CVX",
+    "SOXL 반도체 3배 ETF": "SOXL", "TQQQ 나스닥 3배 ETF": "TQQQ",
+    "QQQ 나스닥100 ETF": "QQQ", "SPY S&P500 ETF": "SPY"
 }
 
-@st.cache_data(ttl=86400)
-def load_krx_list():
-    try:
-        krx = fdr.StockListing('KRX')
-        krx = krx[krx['Code'].str.len() == 6].copy()
-        krx['label'] = krx['Name'] + " (" + krx['Code'] + ")"
-        return dict(zip(krx['label'], krx['Code']))
-    except Exception:
-        return {f"{k} ({v})": v for k, v in SCAN_KRX_UNIVERSE.items()}
-
-@st.cache_data(ttl=86400)
-def load_us_list():
-    base_us = {
-        "NVIDIA 엔비디아 (NVDA)": "NVDA",
-        "Apple 애플 (AAPL)": "AAPL",
-        "Tesla 테슬라 (TSLA)": "TSLA",
-        "Microsoft 마이크로소프트 (MSFT)": "MSFT",
-        "Amazon 아마존 (AMZN)": "AMZN",
-        "Alphabet 구글 (GOOGL)": "GOOGL",
-        "Meta 메타 (META)": "META",
-        "AMD (AMD)": "AMD",
-        "Broadcom 브로드컴 (AVGO)": "AVGO",
-        "TSMC (TSM)": "TSM",
-        "Micron 마이크론 (MU)": "MU",
-        "Palantir 팔란티어 (PLTR)": "PLTR",
-        "IonQ 아이온큐 (IONQ)": "IONQ",
-        "SEALSQ 실스크 (LAES)": "LAES",
-        "SOXL 반도체 3배 ETF (SOXL)": "SOXL",
-        "TQQQ 나스닥 3배 ETF (TQQQ)": "TQQQ",
-        "QQQ 나스닥100 ETF (QQQ)": "QQQ",
-        "SPY S&P500 ETF (SPY)": "SPY",
-    }
-    try:
-        sp500 = fdr.StockListing('S&P500')
-        for _, row in sp500.iterrows():
-            sym = str(row.get('Symbol', '')).strip()
-            name = str(row.get('Name', '')).strip()
-            if sym and not any(v == sym for v in base_us.values()):
-                base_us[f"{name} ({sym})"] = sym
-    except Exception:
-        pass
-    return base_us
+SCAN_KRX_LIST = list(KRX_UNIVERSE.items())[:30]
+SCAN_US_LIST = list(US_UNIVERSE.items())[:30]
 
 def parse_float_safe(val, default=0.0):
     if val is None:
@@ -156,10 +136,9 @@ def _fetch_yahoo_chart_df(symbol, range_str='3y'):
             continue
     return None
 
-def fetch_ohlcv_history(ticker, is_us=False, start_date='2023-01-01'):
+def fetch_ohlcv_history(ticker, is_us=False):
     headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'}
     if not is_us:
-        # 1순위: 네이버 일봉 차트 XML (가장 빠름)
         try:
             url = f"https://fchart.stock.naver.com/sise.nhn?symbol={ticker}&timeframe=day&count=850&requestType=0"
             res = requests.get(url, headers=headers, timeout=3)
@@ -185,23 +164,8 @@ def fetch_ohlcv_history(ticker, is_us=False, start_date='2023-01-01'):
                     return df[~df.index.duplicated(keep='last')]
         except Exception:
             pass
-    else:
-        # 1순위: 야후 차트 JSON API 직접 호출 (fdr 대기 지연 방지)
-        df_y = _fetch_yahoo_chart_df(ticker, range_str='3y')
-        if df_y is not None:
-            return df_y
-
-    # 2순위 폴백: FinanceDataReader
-    try:
-        df = fdr.DataReader(ticker, start_date)[['Open', 'High', 'Low', 'Close', 'Volume']].copy()
-        df = df[df['Close'] > 0]
-        if len(df) >= 80:
-            df.index = pd.to_datetime(df.index).tz_localize(None).normalize()
-            return df[~df.index.duplicated(keep='last')].sort_index()
-    except Exception:
-        pass
-
-    return None
+        return None
+    return _fetch_yahoo_chart_df(ticker, range_str='3y')
 
 @st.cache_data(ttl=120)
 def get_realtime_usdkrw():
@@ -627,7 +591,7 @@ def fmt_price(price, is_us, usdkrw=None):
 
 @st.cache_resource(ttl=3600)
 def build_cached_models(ticker, is_us, session_key, is_post_close_weekday, today_str):
-    df = fetch_ohlcv_history(ticker, is_us=is_us, start_date='2023-01-01')
+    df = fetch_ohlcv_history(ticker, is_us=is_us)
     if df is None or len(df) < 80:
         return None
 
@@ -724,7 +688,6 @@ def build_cached_models(ticker, is_us, session_key, is_post_close_weekday, today
         model.fit(X, train_df[col], sample_weight=sample_weights)
         preds[col] = float(model.predict(base_row)[0])
 
-    # 별도 모델 재학습 없이 최근 60거래일 기준 오차율 산출
     recent_tail = min(60, len(X))
     mae_pct = mean_absolute_error(train_df['T_Close'].iloc[-recent_tail:], model_configs['T_Close'].predict(X.iloc[-recent_tail:])) * 100
 
@@ -910,9 +873,16 @@ st.title("한·미 주식 AI 장 마감 예측기")
 now_kst_init = datetime.now(KST)
 default_market_idx = 1 if (now_kst_init.hour >= 18 or now_kst_init.hour < 8) else 0
 
-tab_single, tab_top10 = st.tabs(["📈 개별 종목 상세 예측", "🏆 다음 장 상승 예측 TOP 10"])
+page_mode = st.radio(
+    "화면 모드",
+    ["📈 개별 종목 상세 예측", "🏆 다음 장 상승 예측 TOP 10"],
+    horizontal=True,
+    label_visibility="collapsed",
+    key="main_page_mode"
+)
+st.divider()
 
-with tab_single:
+if page_mode == "📈 개별 종목 상세 예측":
     market = st.radio(
         "시장 선택",
         ["🇰🇷 국내주식 (KRX)", "🇺🇸 미국주식 (NASDAQ / NYSE)"],
@@ -923,12 +893,12 @@ with tab_single:
     is_us = "미국" in market
 
     if not is_us:
-        stock_map = load_krx_list()
+        stock_map = {f"{k} ({v})": v for k, v in KRX_UNIVERSE.items()}
         labels = list(stock_map.keys())
         default_idx = next((i for i, k in enumerate(labels) if "080220" in k), 0)
         col_search, col_direct = st.columns([3, 1])
         with col_search:
-            selected_label = st.selectbox("종목 검색 (이름 또는 코드)", labels, index=default_idx, key="krx_select")
+            selected_label = st.selectbox("종목 선택", labels, index=default_idx, key="krx_select")
         with col_direct:
             custom_code = st.text_input("코드 직접입력", placeholder="예: 005930", max_chars=6, key="krx_input").strip()
         ticker = custom_code if (len(custom_code) == 6 and custom_code.isdigit()) else stock_map[selected_label]
@@ -936,11 +906,11 @@ with tab_single:
         show_krw = False
         auto_open_predict = False
     else:
-        stock_map = load_us_list()
+        stock_map = {f"{k} ({v})": v for k, v in US_UNIVERSE.items()}
         labels = list(stock_map.keys())
         col_search, col_direct = st.columns([3, 1])
         with col_search:
-            selected_label = st.selectbox("미국 종목 검색 (이름 또는 티커)", labels, index=0, key="us_select")
+            selected_label = st.selectbox("미국 종목 선택", labels, index=0, key="us_select")
         with col_direct:
             custom_code = st.text_input("티커 직접입력", placeholder="예: NVDA", max_chars=10, key="us_input").strip().upper()
         ticker = custom_code if custom_code else stock_map[selected_label]
@@ -962,7 +932,7 @@ with tab_single:
     else:
         _render_prediction_body(ticker, is_us, selected_name_hint, show_krw, auto_open_predict, use_news_weight, is_auto=False)
 
-with tab_top10:
+else:
     st.subheader("AI 통계 기반 다음 장 상승 예측 TOP 10")
     st.caption("시장별 핵심 30개 대표 종목의 최근 3년 주가·수급·매크로 지표를 머신러닝으로 일괄 분석해 기대 상승률 상위 10개를 산출합니다.")
 
@@ -988,7 +958,7 @@ with tab_top10:
     st.info(f"📅 예측 목표 시점: **{target_desc}**")
 
     if st.button("🚀 핵심 30종목 AI 일괄 분석 & TOP 10 산출", type="primary", use_container_width=True, key="btn_run_top10"):
-        universe = SCAN_US_UNIVERSE if scan_is_us else SCAN_KRX_UNIVERSE
+        universe_list = SCAN_US_LIST if scan_is_us else SCAN_KRX_LIST
         today_str = s_now_local.strftime('%Y-%m-%d')
 
         load_macro_features(is_us=scan_is_us)
@@ -1031,11 +1001,11 @@ with tab_top10:
                 return None
 
         results = []
-        total_cnt = len(universe)
+        total_cnt = len(universe_list)
         done_cnt = 0
 
         with ThreadPoolExecutor(max_workers=6) as executor:
-            futures = {executor.submit(score_single, name, tk): tk for name, tk in universe.items()}
+            futures = {executor.submit(score_single, name, tk): tk for name, tk in universe_list}
             for fut in as_completed(futures):
                 done_cnt += 1
                 item = fut.result()
@@ -1059,7 +1029,7 @@ with tab_top10:
         scanned_cnt = saved["scanned_cnt"]
 
         if not top10_list:
-            st.error("데이터를 불러오지 못했습니다. 네트워크 상태를 확인한 뒤 다시 눌러주세요.")
+            st.error("데이터를 불러오지 못했습니다. 잠시 후 다시 버튼을 눌러주세요.")
         else:
             scan_usdkrw = get_realtime_usdkrw() if (scan_is_us and scan_krw) else None
             st.success(f"총 {scanned_cnt}개 핵심 종목 AI 학습 완료 (기준: {saved['updated_at']} KST) · 현재가 대비 마감 기대 상승률 TOP 10")
