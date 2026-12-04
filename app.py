@@ -16,11 +16,72 @@ from sklearn.metrics import mean_absolute_error
 
 st.set_page_config(page_title="한·미 주식 AI 장 마감 예측기", layout="centered")
 
+# 5초 갱신 중 기존 DOM이 사라지거나 흐려지지 않도록 고정 + 숫자 폭 고정(tabular-nums)
 st.markdown(
     """
     <style>
     div[data-stale="true"] {
-        display: none !important;
+        opacity: 1 !important;
+        transition: none !important;
+    }
+    .live-kpi-grid {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 12px;
+        margin: 10px 0 14px 0;
+        font-variant-numeric: tabular-nums;
+    }
+    .live-kpi-card {
+        border: 1px solid rgba(128, 128, 128, 0.25);
+        border-radius: 10px;
+        padding: 12px 14px;
+        background: rgba(128, 128, 128, 0.04);
+    }
+    .live-kpi-label {
+        font-size: 13px;
+        opacity: 0.78;
+        margin-bottom: 4px;
+    }
+    .live-kpi-value {
+        font-size: 24px;
+        font-weight: 700;
+        line-height: 1.25;
+        margin-bottom: 6px;
+    }
+    .live-kpi-badge {
+        display: inline-block;
+        font-size: 12px;
+        font-weight: 600;
+        padding: 2px 8px;
+        border-radius: 999px;
+    }
+    .badge-up {
+        background: rgba(220, 53, 69, 0.14);
+        color: #d93025;
+    }
+    .badge-down {
+        background: rgba(25, 118, 210, 0.14);
+        color: #1976d2;
+    }
+    .badge-neutral {
+        background: rgba(46, 125, 50, 0.14);
+        color: #2e7d32;
+    }
+    .live-slot-table {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 14px;
+        font-variant-numeric: tabular-nums;
+        margin-bottom: 8px;
+    }
+    .live-slot-table th, .live-slot-table td {
+        border: 1px solid rgba(128, 128, 128, 0.22);
+        padding: 8px 12px;
+        text-align: left;
+    }
+    .live-slot-table th {
+        background: rgba(128, 128, 128, 0.08);
+        font-weight: 600;
     }
     </style>
     """,
@@ -102,7 +163,6 @@ def parse_float_safe(val, default=0.0):
         return default
 
 def _fetch_yahoo_chart_raw(symbol, range_str='3y', tz_target=ET):
-    """순수 HTTP 호출: 3년 일봉 DataFrame과 meta(현재가 등)를 동시에 반환"""
     headers = {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
         'Accept': 'application/json'
@@ -144,12 +204,10 @@ def _fetch_yahoo_chart_raw(symbol, range_str='3y', tz_target=ET):
     return None, {}
 
 def fetch_ohlcv_history_raw(ticker, is_us=False):
-    """스레드 안전 순수 데이터 수집 함수 (Streamlit 캐시 호출 없음)"""
     if is_us:
         df, meta = _fetch_yahoo_chart_raw(ticker, range_str='3y', tz_target=ET)
         return df, meta
 
-    # 국내주식 1순위: 네이버 일봉 차트
     headers = {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
         'Referer': f'https://finance.naver.com/item/main.naver?code={ticker}'
@@ -181,7 +239,6 @@ def fetch_ohlcv_history_raw(ticker, is_us=False):
     except Exception:
         pass
 
-    # 국내주식 2순위: 야후 파이낸스 코스피(.KS) -> 코스닥(.KQ) 자동 폴백 (해외 IP 차단 우회)
     for suffix in ['.KS', '.KQ']:
         df, meta = _fetch_yahoo_chart_raw(f"{ticker}{suffix}", range_str='3y', tz_target=KST)
         if df is not None and len(df) >= 80:
@@ -444,7 +501,6 @@ def get_realtime_krx(code, fallback_close=0, name_hint=None):
     except Exception:
         pass
 
-    # 네이버 실시간 API가 해외 IP로 차단될 경우 야후 파이낸스(.KS/.KQ) 실시간 시세 폴백
     for suffix in ['.KS', '.KQ']:
         try:
             url = f"https://query2.finance.yahoo.com/v8/finance/chart/{code}{suffix}?interval=1d&range=1d"
@@ -633,7 +689,6 @@ def fmt_price(price, is_us, usdkrw=None):
     return usd_str
 
 def train_models_from_df(df, macro_df, is_us, is_post_close_weekday, today_str, rt_today=None):
-    """순수 학습 함수 (스레드 안전, 메인 스레드에서 빠른 실행)"""
     if df is None or len(df) < 80:
         return None
 
@@ -758,171 +813,248 @@ def build_cached_models(ticker, is_us, session_key, is_post_close_weekday, today
     macro_df = load_macro_features(is_us=is_us)
     return train_models_from_df(df, macro_df, is_us, is_post_close_weekday, today_str, rt_today=rt_today)
 
+def compute_live_snapshot(ticker, is_us, selected_name_hint, show_krw, use_news_weight):
+    now_local, target_date, is_intraday, is_post_close_weekday, progress, _ = get_session_info(is_us)
+    session_key = f"{is_us}_{target_date}_{is_post_close_weekday}"
+    result = build_cached_models(ticker, is_us, session_key, is_post_close_weekday, now_local.strftime('%Y-%m-%d'))
+    if result is None:
+        return None
+
+    preds, base_close, mae_pct, macro_summary = result
+    usdkrw_rate = get_realtime_usdkrw() if (is_us and show_krw) else None
+    rt = (
+        get_realtime_us(ticker, fallback_close=base_close)
+        if is_us else
+        get_realtime_krx(ticker, fallback_close=base_close, name_hint=selected_name_hint)
+    )
+    stock_title = rt['Name'] if rt['Name'] != ticker else selected_name_hint
+    articles, news_score, pos_cnt, neg_cnt = fetch_realtime_news(ticker, stock_title, is_us=is_us, limit=8)
+
+    news_adj = (news_score * 0.012) if use_news_weight else 0.0
+    has_extended_quote = is_us and (not is_intraday) and (rt['Close'] > 0) and (abs(rt['Close'] - base_close) > 1e-4)
+
+    if is_intraday:
+        pred_open = round_price(rt['Open'] if rt['Open'] > 0 else rt['Close'], is_us)
+        intraday_ret = (preds['T_Close'] - preds['T_Open']) + news_adj
+        rem_ret = intraday_ret * (1.0 - progress)
+        pred_close = round_price(rt['Close'] * (1.0 + rem_ret), is_us)
+        up_margin = max(0.005, preds['T_High'] - preds['T_Open']) + max(0.0, news_adj)
+        down_margin = min(-0.005, preds['T_Low'] - preds['T_Open']) + min(0.0, news_adj)
+        pred_high = max(rt['High'], pred_open, pred_close, round_price(pred_open * (1.0 + up_margin), is_us))
+        pred_low = min(rt['Low'], pred_open, pred_close, round_price(pred_open * (1.0 + down_margin), is_us))
+    elif has_extended_quote:
+        pred_open = round_price(rt['Close'], True)
+        intraday_delta = (preds['T_Close'] - preds['T_Open']) + news_adj
+        pred_close = round_price(rt['Close'] * (1.0 + intraday_delta), True)
+        pred_high = max(pred_open, pred_close, round_price(rt['Close'] * (1.0 + max(0.0, preds['T_High'] - preds['T_Open']) + max(0, news_adj)), True))
+        pred_low = min(pred_open, pred_close, round_price(rt['Close'] * (1.0 + min(0.0, preds['T_Low'] - preds['T_Open']) + min(0, news_adj)), True))
+    else:
+        pred_open = round_price(base_close * (1.0 + preds['T_Open'] + news_adj * 0.5), is_us)
+        pred_close = round_price(base_close * (1.0 + preds['T_Close'] + news_adj), is_us)
+        pred_high = max(pred_open, pred_close, round_price(base_close * (1.0 + preds['T_High'] + max(0, news_adj)), is_us))
+        pred_low = min(pred_open, pred_close, round_price(base_close * (1.0 + preds['T_Low'] + min(0, news_adj)), is_us))
+
+    weights = [0.0, 0.25, 0.40, 0.50, 0.62, 0.78, 0.92, 1.0]
+    if not is_us:
+        slots = ['09:00 (시가)', '10:00', '11:00', '12:00', '13:00', '14:00', '15:00', '15:30 (마감)']
+        close_label = f"{target_date.strftime('%Y-%m-%d')} 15:30 KST 장 마감"
+    else:
+        us_times = [time(9, 30), time(10, 30), time(11, 30), time(12, 30), time(13, 30), time(14, 30), time(15, 30), time(16, 0)]
+        slots = []
+        for idx, st_t in enumerate(us_times):
+            dt_et = datetime.combine(target_date, st_t, tzinfo=ET)
+            dt_kst = dt_et.astimezone(KST)
+            tag = " (개장)" if idx == 0 else (" (마감)" if idx == len(us_times) - 1 else "")
+            slots.append(f"{st_t.strftime('%H:%M')} ET / 한국 {dt_kst.strftime('%H:%M')}{tag}")
+        close_kst = datetime.combine(target_date, time(16, 0), tzinfo=ET).astimezone(KST)
+        close_label = f"{target_date.strftime('%Y-%m-%d')} 16:00 ET (한국 {close_kst.strftime('%m-%d %H:%M')}) 장 마감"
+
+    start_p = rt['Close'] if is_intraday else pred_open
+    rows = []
+    valid_short_labels, valid_prices = [], []
+
+    for s, w in zip(slots, weights):
+        if is_intraday and w < progress:
+            continue
+        adj_w = (w - progress) / max(1e-6, (1.0 - progress)) if is_intraday else w
+        p = round_price(start_p + (pred_close - start_p) * adj_w, is_us)
+        valid_short_labels.append(s.split()[0])
+        valid_prices.append(p)
+        rows.append({
+            "slot": s,
+            "price_str": fmt_price(p, is_us, usdkrw_rate),
+            "pct_str": f"{((p - base_close)/base_close)*100:+.2f}%"
+        })
+
+    return {
+        "stock_title": stock_title,
+        "close_label": close_label,
+        "target_date": target_date,
+        "is_intraday": is_intraday,
+        "rt": rt,
+        "base_close": base_close,
+        "pred_open": pred_open,
+        "pred_close": pred_close,
+        "pred_high": pred_high,
+        "pred_low": pred_low,
+        "mae_pct": mae_pct,
+        "macro_summary": macro_summary,
+        "usdkrw_rate": usdkrw_rate,
+        "articles": articles,
+        "news_score": news_score,
+        "pos_cnt": pos_cnt,
+        "neg_cnt": neg_cnt,
+        "rows": rows,
+        "valid_short_labels": valid_short_labels,
+        "valid_prices": valid_prices,
+    }
+
+def _badge_cls(val):
+    if val > 0.0001:
+        return "badge-up"
+    elif val < -0.0001:
+        return "badge-down"
+    return "badge-neutral"
+
+def _render_live_numbers_only(ticker, is_us, selected_name_hint, show_krw, use_news_weight, is_auto=True):
+    snap = compute_live_snapshot(ticker, is_us, selected_name_hint, show_krw, use_news_weight)
+    if snap is None:
+        st.warning(f"`{ticker}` 데이터를 불러올 수 없거나 상장 기간이 너무 짧습니다(80거래일 미만). 종목코드를 다시 확인해주세요.")
+        return
+
+    rt = snap["rt"]
+    base_close = snap["base_close"]
+    pred_open = snap["pred_open"]
+    pred_close = snap["pred_close"]
+    pred_high = snap["pred_high"]
+    pred_low = snap["pred_low"]
+    mae_pct = snap["mae_pct"]
+    usdkrw_rate = snap["usdkrw_rate"]
+    news_score = snap["news_score"]
+    pos_cnt = snap["pos_cnt"]
+    neg_cnt = snap["neg_cnt"]
+
+    now_vs_prev_pct = ((rt['Close'] - base_close) / base_close) * 100
+    total_ret_pct = ((pred_close - base_close) / base_close) * 100
+    now_kst_str = datetime.now(KST).strftime('%Y-%m-%d %H:%M:%S')
+    fx_caption = f" | 적용 환율: 1달러 = {usdkrw_rate:,.2f}원" if usdkrw_rate else ""
+    live_badge = "🟢 5초 자동갱신 중 (화면 고정)" if is_auto else "⏸️ 수동 모드"
+
+    if usdkrw_rate:
+        now_krw = int(round(rt['Close'] * usdkrw_rate, -1))
+        pred_krw = int(round(pred_close * usdkrw_rate, -1))
+        low_krw = int(round(pred_low * usdkrw_rate, -1))
+        high_krw = int(round(pred_high * usdkrw_rate, -1))
+
+        open_sub = f"개장시가 {fmt_price(pred_open, True)}" if snap["is_intraday"] else f"전일 {fmt_price(base_close, True)}"
+        c1_title = f"현재가 ({rt.get('session', '실시간')})"
+        c1_val = fmt_price(rt['Close'], True)
+        c1_sub = f"{now_vs_prev_pct:+.2f}% · {now_krw:,}원 ({open_sub})"
+
+        c2_val = fmt_price(pred_close, True)
+        c2_sub = f"{total_ret_pct:+.2f}% ({pred_krw:,}원)"
+
+        c3_val = f"{fmt_price(pred_low, True)} ~ {fmt_price(pred_high, True)}"
+        c3_sub = f"{low_krw:,}~{high_krw:,}원 (±{mae_pct:.2f}%)"
+    else:
+        c1_title = "기준 종가 / 현재가"
+        c1_val = fmt_price(rt['Close'], is_us)
+        c1_sub = f"{now_vs_prev_pct:+.2f}% (기준 {fmt_price(base_close, is_us)})"
+
+        c2_val = fmt_price(pred_close, is_us)
+        c2_sub = f"{total_ret_pct:+.2f}%"
+
+        c3_val = f"{fmt_price(pred_low, is_us)} ~ {fmt_price(pred_high, is_us)}"
+        c3_sub = f"검증 오차 ±{mae_pct:.2f}%"
+
+    news_label = "호재 우세" if news_score > 0.1 else ("악재 우세" if news_score < -0.1 else "중립")
+    news_badge_cls = "badge-up" if news_score > 0.1 else ("badge-down" if news_score < -0.1 else "badge-neutral")
+
+    rows_html = "".join(
+        f"<tr><td>{r['slot']}</td><td><b>{r['price_str']}</b></td><td>{r['pct_str']}</td></tr>"
+        for r in snap["rows"]
+    )
+
+    html_block = f"""
+    <h3 style="margin:6px 0 4px 0;">[{snap['stock_title']} ({ticker})] 목표: {snap['close_label']}</h3>
+    <div style="font-size:13px;opacity:0.75;margin-bottom:8px;font-variant-numeric:tabular-nums;">
+        {live_badge} | 마지막 동기화: {now_kst_str} KST ({rt['source']}){fx_caption} | {snap['macro_summary']}
+    </div>
+    <div class="live-kpi-grid">
+        <div class="live-kpi-card">
+            <div class="live-kpi-label">{c1_title}</div>
+            <div class="live-kpi-value">{c1_val}</div>
+            <span class="live-kpi-badge {_badge_cls(now_vs_prev_pct)}">{c1_sub}</span>
+        </div>
+        <div class="live-kpi-card">
+            <div class="live-kpi-label">장 마감 예측가</div>
+            <div class="live-kpi-value">{c2_val}</div>
+            <span class="live-kpi-badge {_badge_cls(total_ret_pct)}">{c2_sub}</span>
+        </div>
+        <div class="live-kpi-card">
+            <div class="live-kpi-label">신뢰 변동 범위</div>
+            <div class="live-kpi-value" style="font-size:20px;">{c3_val}</div>
+            <span class="live-kpi-badge badge-neutral">{c3_sub}</span>
+        </div>
+        <div class="live-kpi-card">
+            <div class="live-kpi-label">실시간 뉴스 심리</div>
+            <div class="live-kpi-value">{news_label}</div>
+            <span class="live-kpi-badge {news_badge_cls}">호재 {pos_cnt} / 악재 {neg_cnt}</span>
+        </div>
+    </div>
+    <table class="live-slot-table">
+        <thead>
+            <tr><th>시간대</th><th>예상 주가</th><th>기준가 대비</th></tr>
+        </thead>
+        <tbody>
+            {rows_html}
+        </tbody>
+    </table>
+    """
+    st.markdown(html_block, unsafe_allow_html=True)
+
 @st.fragment(run_every=5)
-def render_live_prediction_fragment(ticker, is_us, selected_name_hint, show_krw, auto_open_predict, use_news_weight):
-    _render_prediction_body(ticker, is_us, selected_name_hint, show_krw, auto_open_predict, use_news_weight, is_auto=True)
+def render_live_numbers_fragment(ticker, is_us, selected_name_hint, show_krw, use_news_weight):
+    _render_live_numbers_only(ticker, is_us, selected_name_hint, show_krw, use_news_weight, is_auto=True)
 
-def _render_prediction_body(ticker, is_us, selected_name_hint, show_krw, auto_open_predict, use_news_weight, is_auto=True):
-    with st.container():
-        now_local, target_date, is_intraday, is_post_close_weekday, progress, _ = get_session_info(is_us)
-        session_key = f"{is_us}_{target_date}_{is_post_close_weekday}"
+def render_static_chart_and_news(ticker, is_us, selected_name_hint, show_krw, use_news_weight):
+    snap = compute_live_snapshot(ticker, is_us, selected_name_hint, show_krw, use_news_weight)
+    if snap is None:
+        return
 
-        if is_us and auto_open_predict:
-            open_dt_et = datetime.combine(target_date, time(9, 30), tzinfo=ET)
-            open_dt_kst = open_dt_et.astimezone(KST)
-            sec_to_open = (open_dt_et - now_local).total_seconds()
+    base_close = snap["base_close"]
+    pred_low = snap["pred_low"]
+    pred_high = snap["pred_high"]
+    target_date = snap["target_date"]
 
-            if 0 < sec_to_open <= 21600:
-                components.html(
-                    f"""
-                    <div style="padding:10px 14px;border-radius:8px;background:#eef6ff;border:1px solid #b6d4fe;color:#084298;font-size:14px;font-family:sans-serif;">
-                        ⏰ 미국 정규장 개장(한국 <b>{open_dt_kst.strftime('%H:%M')}</b>)까지 <b id="us_cd">--:--:--</b> 남음 — 개장 정각에 자동으로 시가 반영 예측이 전환됩니다.
-                    </div>
-                    <script>
-                        let rem = {int(sec_to_open)};
-                        function fmt(s) {{
-                            const h = String(Math.floor(s / 3600)).padStart(2, '0');
-                            const m = String(Math.floor((s % 3600) / 60)).padStart(2, '0');
-                            const sec = String(Math.max(0, s % 60)).padStart(2, '0');
-                            return h + ':' + m + ':' + sec;
-                        }}
-                        document.getElementById('us_cd').innerText = fmt(rem);
-                        setInterval(() => {{
-                            if (rem > 0) rem -= 1;
-                            document.getElementById('us_cd').innerText = fmt(rem);
-                        }}, 1000);
-                    </script>
-                    """,
-                    height=54,
-                )
+    fig, ax = plt.subplots(figsize=(8, 4))
+    x_labels = ['Prev Close'] + snap["valid_short_labels"]
+    y_vals = [base_close] + snap["valid_prices"]
+    x_idx = np.arange(len(x_labels))
 
-        result = build_cached_models(ticker, is_us, session_key, is_post_close_weekday, now_local.strftime('%Y-%m-%d'))
-        if result is None:
-            st.warning(f"`{ticker}` 데이터를 불러올 수 없거나 상장 기간이 너무 짧습니다(80거래일 미만). 종목코드를 다시 확인해주세요.")
-            return
+    ax.plot(x_idx, y_vals, marker='o', color='#1f6feb', linewidth=2)
+    ax.fill_between(x_idx[1:], pred_low, pred_high, color='#1f6feb', alpha=0.12)
+    ax.axhline(base_close, color='gray', linestyle=':', linewidth=1)
+    for idx, val in enumerate(y_vals):
+        lbl = f"${val:,.2f}" if is_us else f"{int(val):,}"
+        ax.annotate(lbl, (idx, val), textcoords="offset points", xytext=(0, 8), ha='center', fontsize=8)
+    ax.set_xticks(x_idx)
+    ax.set_xticklabels(x_labels, rotation=25)
+    ax.set_title(f"{ticker} - Forecast Until {target_date.strftime('%Y-%m-%d')} Close")
+    ax.grid(True, alpha=0.3)
+    plt.tight_layout()
+    st.pyplot(fig)
+    plt.close(fig)
 
-        preds, base_close, mae_pct, macro_summary = result
-        usdkrw_rate = get_realtime_usdkrw() if (is_us and show_krw) else None
-
-        rt = (
-            get_realtime_us(ticker, fallback_close=base_close)
-            if is_us else
-            get_realtime_krx(ticker, fallback_close=base_close, name_hint=selected_name_hint)
-        )
-        stock_title = rt['Name'] if rt['Name'] != ticker else selected_name_hint
-        articles, news_score, pos_cnt, neg_cnt = fetch_realtime_news(ticker, stock_title, is_us=is_us, limit=8)
-
-        news_adj = (news_score * 0.012) if use_news_weight else 0.0
-        has_extended_quote = is_us and (not is_intraday) and (rt['Close'] > 0) and (abs(rt['Close'] - base_close) > 1e-4)
-
-        if is_intraday:
-            pred_open = round_price(rt['Open'] if rt['Open'] > 0 else rt['Close'], is_us)
-            intraday_ret = (preds['T_Close'] - preds['T_Open']) + news_adj
-            rem_ret = intraday_ret * (1.0 - progress)
-            pred_close = round_price(rt['Close'] * (1.0 + rem_ret), is_us)
-            up_margin = max(0.005, preds['T_High'] - preds['T_Open']) + max(0.0, news_adj)
-            down_margin = min(-0.005, preds['T_Low'] - preds['T_Open']) + min(0.0, news_adj)
-            pred_high = max(rt['High'], pred_open, pred_close, round_price(pred_open * (1.0 + up_margin), is_us))
-            pred_low = min(rt['Low'], pred_open, pred_close, round_price(pred_open * (1.0 + down_margin), is_us))
-        elif has_extended_quote:
-            pred_open = round_price(rt['Close'], True)
-            intraday_delta = (preds['T_Close'] - preds['T_Open']) + news_adj
-            pred_close = round_price(rt['Close'] * (1.0 + intraday_delta), True)
-            pred_high = max(pred_open, pred_close, round_price(rt['Close'] * (1.0 + max(0.0, preds['T_High'] - preds['T_Open']) + max(0, news_adj)), True))
-            pred_low = min(pred_open, pred_close, round_price(rt['Close'] * (1.0 + min(0.0, preds['T_Low'] - preds['T_Open']) + min(0, news_adj)), True))
-        else:
-            pred_open = round_price(base_close * (1.0 + preds['T_Open'] + news_adj * 0.5), is_us)
-            pred_close = round_price(base_close * (1.0 + preds['T_Close'] + news_adj), is_us)
-            pred_high = max(pred_open, pred_close, round_price(base_close * (1.0 + preds['T_High'] + max(0, news_adj)), is_us))
-            pred_low = min(pred_open, pred_close, round_price(base_close * (1.0 + preds['T_Low'] + min(0, news_adj)), is_us))
-
-        weights = [0.0, 0.25, 0.40, 0.50, 0.62, 0.78, 0.92, 1.0]
-        if not is_us:
-            slots = ['09:00 (시가)', '10:00', '11:00', '12:00', '13:00', '14:00', '15:00', '15:30 (마감)']
-            close_label = f"{target_date.strftime('%Y-%m-%d')} 15:30 KST 장 마감"
-        else:
-            us_times = [time(9, 30), time(10, 30), time(11, 30), time(12, 30), time(13, 30), time(14, 30), time(15, 30), time(16, 0)]
-            slots = []
-            for idx, st_t in enumerate(us_times):
-                dt_et = datetime.combine(target_date, st_t, tzinfo=ET)
-                dt_kst = dt_et.astimezone(KST)
-                tag = " (개장)" if idx == 0 else (" (마감)" if idx == len(us_times) - 1 else "")
-                slots.append(f"{st_t.strftime('%H:%M')} ET / 한국 {dt_kst.strftime('%H:%M')}{tag}")
-            close_kst = datetime.combine(target_date, time(16, 0), tzinfo=ET).astimezone(KST)
-            close_label = f"{target_date.strftime('%Y-%m-%d')} 16:00 ET (한국 {close_kst.strftime('%m-%d %H:%M')}) 장 마감"
-
-        start_p = rt['Close'] if is_intraday else pred_open
-        rows = []
-        valid_short_labels, valid_prices = [], []
-
-        for s, w in zip(slots, weights):
-            if is_intraday and w < progress:
-                continue
-            adj_w = (w - progress) / max(1e-6, (1.0 - progress)) if is_intraday else w
-            p = round_price(start_p + (pred_close - start_p) * adj_w, is_us)
-            valid_short_labels.append(s.split()[0])
-            valid_prices.append(p)
-            rows.append({"시간대": s, "예상 주가": fmt_price(p, is_us, usdkrw_rate), "기준가 대비": f"{((p - base_close)/base_close)*100:+.2f}%"})
-
-        now_vs_prev_pct = ((rt['Close'] - base_close) / base_close) * 100
-        total_ret_pct = ((pred_close - base_close) / base_close) * 100
-        now_kst_str = datetime.now(KST).strftime('%Y-%m-%d %H:%M:%S')
-        fx_caption = f" | 적용 환율: 1달러 = {usdkrw_rate:,.2f}원" if usdkrw_rate else ""
-        live_badge = "🟢 5초 자동갱신 중" if is_auto else "⏸️ 수동 모드"
-
-        st.subheader(f"[{stock_title} ({ticker})] 목표: {close_label}")
-        st.caption(f"{live_badge} | 마지막 동기화: {now_kst_str} KST ({rt['source']}){fx_caption} | {macro_summary}")
-
-        r1_c1, r1_c2 = st.columns(2)
-        r2_c1, r2_c2 = st.columns(2)
-
-        if usdkrw_rate:
-            now_krw = int(round(rt['Close'] * usdkrw_rate, -1))
-            pred_krw = int(round(pred_close * usdkrw_rate, -1))
-            low_krw = int(round(pred_low * usdkrw_rate, -1))
-            high_krw = int(round(pred_high * usdkrw_rate, -1))
-
-            open_sub = f"개장시가 {fmt_price(pred_open, True)}" if is_intraday else f"전일 {fmt_price(base_close, True)}"
-            r1_c1.metric(f"현재가 ({rt.get('session', '실시간')})", fmt_price(rt['Close'], True), f"{now_vs_prev_pct:+.2f}% · {now_krw:,}원 ({open_sub})")
-            r1_c2.metric("장 마감 예측가", fmt_price(pred_close, True), f"{total_ret_pct:+.2f}% ({pred_krw:,}원)")
-            r2_c1.metric("신뢰 변동 범위", f"{fmt_price(pred_low, True)} ~ {fmt_price(pred_high, True)}", f"{low_krw:,}~{high_krw:,}원 (±{mae_pct:.2f}%)")
-        else:
-            r1_c1.metric("기준 종가 / 현재가", fmt_price(rt['Close'], is_us), f"{now_vs_prev_pct:+.2f}% (기준 {fmt_price(base_close, is_us)})")
-            r1_c2.metric("장 마감 예측가", fmt_price(pred_close, is_us), f"{total_ret_pct:+.2f}%")
-            r2_c1.metric("신뢰 변동 범위", f"{fmt_price(pred_low, is_us)} ~ {fmt_price(pred_high, is_us)}", f"검증 오차 ±{mae_pct:.2f}%")
-
-        news_label = "호재 우세" if news_score > 0.1 else ("악재 우세" if news_score < -0.1 else "중립")
-        r2_c2.metric("실시간 뉴스 심리", news_label, f"호재 {pos_cnt} / 악재 {neg_cnt}")
-
-        st.table(pd.DataFrame(rows))
-
-        fig, ax = plt.subplots(figsize=(8, 4))
-        x_labels = ['Prev Close'] + valid_short_labels
-        y_vals = [base_close] + valid_prices
-        x_idx = np.arange(len(x_labels))
-
-        ax.plot(x_idx, y_vals, marker='o', color='#1f6feb', linewidth=2)
-        ax.fill_between(x_idx[1:], pred_low, pred_high, color='#1f6feb', alpha=0.12)
-        ax.axhline(base_close, color='gray', linestyle=':', linewidth=1)
-        for idx, val in enumerate(y_vals):
-            lbl = f"${val:,.2f}" if is_us else f"{int(val):,}"
-            ax.annotate(lbl, (idx, val), textcoords="offset points", xytext=(0, 8), ha='center', fontsize=8)
-        ax.set_xticks(x_idx)
-        ax.set_xticklabels(x_labels, rotation=25)
-        ax.set_title(f"{ticker} - Forecast Until {target_date.strftime('%Y-%m-%d')} Close")
-        ax.grid(True, alpha=0.3)
-        plt.tight_layout()
-        st.pyplot(fig)
-        plt.close(fig)
-
-        st.divider()
-        st.subheader(f"실시간 {stock_title} ({ticker}) 관련 최신 뉴스")
-        if articles:
-            for art in articles:
-                badge = "🟢 [호재]" if art['tag'] == "호재" else ("🔴 [악재]" if art['tag'] == "악재" else "⚪ [중립]")
-                st.markdown(f"- {badge} [{art['title']}]({art['link']}) `({art['press']} · {art['time']})`")
-        else:
-            st.info("현재 불러올 수 있는 최신 뉴스가 없습니다.")
+    st.divider()
+    st.subheader(f"실시간 {snap['stock_title']} ({ticker}) 관련 최신 뉴스")
+    articles = snap["articles"]
+    if articles:
+        for art in articles:
+            badge = "🟢 [호재]" if art['tag'] == "호재" else ("🔴 [악재]" if art['tag'] == "악재" else "⚪ [중립]")
+            st.markdown(f"- {badge} [{art['title']}]({art['link']}) `({art['press']} · {art['time']})`")
+    else:
+        st.info("현재 불러올 수 있는 최신 뉴스가 없습니다.")
 
 st.title("한·미 주식 AI 장 마감 예측기")
 
@@ -983,10 +1115,44 @@ if page_mode == "📈 개별 종목 상세 예측":
     with c_live2:
         auto_live_refresh = st.checkbox("🔄 실시간 시세 자동 갱신 (5초마다)", value=True, key="auto_refresh")
 
+    # 미장 개장 카운트다운 배너 (5초 갱신 바깥에 1회만 렌더링해 깜빡임 없음)
+    if is_us and auto_open_predict:
+        now_local, target_date, _, _, _, _ = get_session_info(True)
+        open_dt_et = datetime.combine(target_date, time(9, 30), tzinfo=ET)
+        open_dt_kst = open_dt_et.astimezone(KST)
+        sec_to_open = (open_dt_et - now_local).total_seconds()
+        if 0 < sec_to_open <= 21600:
+            components.html(
+                f"""
+                <div style="padding:10px 14px;border-radius:8px;background:#eef6ff;border:1px solid #b6d4fe;color:#084298;font-size:14px;font-family:sans-serif;">
+                    ⏰ 미국 정규장 개장(한국 <b>{open_dt_kst.strftime('%H:%M')}</b>)까지 <b id="us_cd">--:--:--</b> 남음 — 개장 정각에 자동으로 시가 반영 예측이 전환됩니다.
+                </div>
+                <script>
+                    let rem = {int(sec_to_open)};
+                    function fmt(s) {{
+                        const h = String(Math.floor(s / 3600)).padStart(2, '0');
+                        const m = String(Math.floor((s % 3600) / 60)).padStart(2, '0');
+                        const sec = String(Math.max(0, s % 60)).padStart(2, '0');
+                        return h + ':' + m + ':' + sec;
+                    }}
+                    document.getElementById('us_cd').innerText = fmt(rem);
+                    setInterval(() => {{
+                        if (rem > 0) rem -= 1;
+                        document.getElementById('us_cd').innerText = fmt(rem);
+                    }}, 1000);
+                </script>
+                """,
+                height=54,
+            )
+
+    # 1) 상단 실시간 숫자 영역: 5초마다 텍스트만 즉시 교체
     if auto_live_refresh:
-        render_live_prediction_fragment(ticker, is_us, selected_name_hint, show_krw, auto_open_predict, use_news_weight)
+        render_live_numbers_fragment(ticker, is_us, selected_name_hint, show_krw, use_news_weight)
     else:
-        _render_prediction_body(ticker, is_us, selected_name_hint, show_krw, auto_open_predict, use_news_weight, is_auto=False)
+        _render_live_numbers_only(ticker, is_us, selected_name_hint, show_krw, use_news_weight, is_auto=False)
+
+    # 2) 하단 차트 및 뉴스 영역: 종목/옵션 변경 시에만 렌더링 (5초 주기 재그리기 제외)
+    render_static_chart_and_news(ticker, is_us, selected_name_hint, show_krw, use_news_weight)
 
 else:
     st.subheader("AI 통계 기반 다음 장 상승 예측 TOP 10")
@@ -1020,7 +1186,6 @@ else:
         prog_bar = st.progress(0, text="1단계: 매크로 시장 지표 로딩 중...")
         macro_df = load_macro_features(is_us=scan_is_us)
 
-        # 스레드에서는 Streamlit 캐시 함수 없이 순수 네트워크 요청만 병렬 수행 (교착 상태 방지)
         def fetch_bundle_pure(name, tk):
             try:
                 df, meta = fetch_ohlcv_history_raw(tk, is_us=scan_is_us)
@@ -1054,7 +1219,6 @@ else:
                     text=f"2단계: 종목 데이터 및 실시간 시세 수집 중... ({done_fetch}/{total_cnt})"
                 )
 
-        # 메인 스레드에서 빠른 순차 AI 학습 (OpenMP 충돌 방지)
         results = []
         valid_cnt = len(fetched_bundles)
         for idx, b in enumerate(fetched_bundles, start=1):
