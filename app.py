@@ -13,7 +13,6 @@ from email.utils import parsedate_to_datetime
 from datetime import datetime, timedelta, time
 from zoneinfo import ZoneInfo
 from sklearn.ensemble import HistGradientBoostingRegressor, HistGradientBoostingClassifier
-from sklearn.metrics import mean_absolute_error
 
 st.set_page_config(page_title="한·미 주식 AI 장 마감 예측기", layout="centered")
 
@@ -225,10 +224,8 @@ def calc_realtime_probabilities(
     rem_factor = math.sqrt(max(0.08, 1.0 - progress)) if is_intraday else 1.0
     rem_sigma = max(0.003, sigma * rem_factor)
 
-    # 1) 현재가 대비 마감 시 기대수익률 기반 확률
     rem_ret = (pred_close - now_p) / max(1e-8, now_p)
 
-    # 2) 실시간 장중/장외 가격 탄력(모멘텀) 보정
     live_momentum_z = 0.0
     if is_intraday and rt.get('Open', 0) > 0:
         intraday_move = (now_p - rt['Open']) / rt['Open']
@@ -239,10 +236,8 @@ def calc_realtime_probabilities(
         ext_move = (now_p - base_close) / base_close
         live_momentum_z = (ext_move / sigma) * 0.25
 
-    # 3) 실시간 뉴스 심리 보정
     news_z = (news_score * 0.25) if use_news_weight else 0.0
 
-    # 전일 종가 대비 상승 마감(양전) 확률
     total_ret = (pred_close - base_close) / max(1e-8, base_close)
     z_vs_prev = (total_ret / rem_sigma) + (live_momentum_z * 0.5) + news_z
     dist_prob_prev = _normal_cdf(z_vs_prev)
@@ -251,7 +246,6 @@ def calc_realtime_probabilities(
     prob_down_prev = round(100.0 - prob_up_prev, 1)
     prob_up_prev = round(100.0 - prob_down_prev, 1)
 
-    # 현재가 대비 마감까지 추가 상승/하락 확률
     if abs(now_p - base_close) <= 1e-6 and not is_intraday:
         prob_up_now, prob_down_now = prob_up_prev, prob_down_prev
     else:
@@ -885,10 +879,12 @@ def train_models_from_df(df, macro_df, is_us, is_post_close_weekday, today_str, 
         model.fit(X, train_df[col], sample_weight=sample_weights)
         preds[col] = float(model.predict(base_row)[0])
 
-    # 상승/하락 방향성 분류 모델
     clf = HistGradientBoostingClassifier(max_depth=4, learning_rate=0.07, max_iter=80, early_stopping=False, random_state=42)
     clf.fit(X, train_df['T_Up'], sample_weight=sample_weights)
-    base_prob_up = float(clf.predict_proba(base_row)[0][1])
+    if len(clf.classes_) == 2:
+        base_prob_up = float(clf.predict_proba(base_row)[0][1])
+    else:
+        base_prob_up = float(clf.classes_[0])
 
     recent_tail = min(60, len(X))
     recent_err = train_df['T_Close'].iloc[-recent_tail:] - model_configs['T_Close'].predict(X.iloc[-recent_tail:])
@@ -911,7 +907,7 @@ def train_models_from_df(df, macro_df, is_us, is_post_close_weekday, today_str, 
     return preds, base_close, mae_pct, macro_summary, base_prob_up, resid_std
 
 @st.cache_resource(ttl=3600)
-def build_cached_models(ticker, is_us, session_key, is_post_close_weekday, today_str):
+def build_cached_models(ticker, is_us, session_key, is_post_close_weekday, today_str, cache_ver="v3_prob"):
     df, _ = fetch_ohlcv_history_raw(ticker, is_us=is_us)
     if df is None or len(df) < 80:
         return None
@@ -924,11 +920,17 @@ def build_cached_models(ticker, is_us, session_key, is_post_close_weekday, today
 def compute_live_snapshot(ticker, is_us, selected_name_hint, show_krw, use_news_weight):
     now_local, target_date, is_intraday, is_post_close_weekday, progress, _ = get_session_info(is_us)
     session_key = f"{is_us}_{target_date}_{is_post_close_weekday}"
-    result = build_cached_models(ticker, is_us, session_key, is_post_close_weekday, now_local.strftime('%Y-%m-%d'))
-    if result is None:
+    result = build_cached_models(ticker, is_us, session_key, is_post_close_weekday, now_local.strftime('%Y-%m-%d'), cache_ver="v3_prob")
+    if not isinstance(result, (tuple, list)) or len(result) < 4:
         return None
 
-    preds, base_close, mae_pct, macro_summary, base_prob_up, resid_std = result
+    if len(result) >= 6:
+        preds, base_close, mae_pct, macro_summary, base_prob_up, resid_std = result[:6]
+    else:
+        preds, base_close, mae_pct, macro_summary = result[:4]
+        base_prob_up = 0.5
+        resid_std = max(0.006, (mae_pct / 100.0) * 1.25)
+
     usdkrw_rate = get_realtime_usdkrw() if (is_us and show_krw) else None
     rt = (
         get_realtime_us(ticker, fallback_close=base_close)
@@ -1185,7 +1187,8 @@ def render_static_chart_and_news(ticker, is_us, selected_name_hint, show_krw, us
     x_idx = np.arange(len(x_labels))
 
     ax.plot(x_idx, y_vals, marker='o', color='#1f6feb', linewidth=2)
-    ax.fill_between(x_idx[1:], pred_low, pred_high, color='#1f6feb', alpha=0.12)
+    if len(x_idx) > 1:
+        ax.fill_between(x_idx[1:], pred_low, pred_high, color='#1f6feb', alpha=0.12)
     ax.axhline(base_close, color='gray', linestyle=':', linewidth=1)
     for idx, val in enumerate(y_vals):
         lbl = f"${val:,.2f}" if is_us else f"{int(val):,}"
