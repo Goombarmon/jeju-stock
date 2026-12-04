@@ -3,6 +3,7 @@ import streamlit.components.v1 as components
 import pandas as pd
 import numpy as np
 import requests
+import re
 import xml.etree.ElementTree as ET
 import matplotlib.pyplot as plt
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -100,15 +101,20 @@ def parse_float_safe(val, default=0.0):
     except ValueError:
         return default
 
-def _fetch_yahoo_chart_df(symbol, range_str='3y'):
-    headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'}
+def _fetch_yahoo_chart_raw(symbol, range_str='3y', tz_target=ET):
+    """순수 HTTP 호출: 3년 일봉 DataFrame과 meta(현재가 등)를 동시에 반환"""
+    headers = {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        'Accept': 'application/json'
+    }
     for host in ['query2.finance.yahoo.com', 'query1.finance.yahoo.com']:
         try:
             url = f"https://{host}/v8/finance/chart/{quote(symbol)}?range={range_str}&interval=1d"
-            res = requests.get(url, headers=headers, timeout=3)
+            res = requests.get(url, headers=headers, timeout=4)
             if res.status_code == 200:
                 result = res.json().get('chart', {}).get('result')
                 if result:
+                    meta = result[0].get('meta') or {}
                     ts_list = result[0].get('timestamp') or []
                     q = (result[0].get('indicators', {}).get('quote') or [{}])[0]
                     opens = q.get('open') or []
@@ -120,7 +126,7 @@ def _fetch_yahoo_chart_df(symbol, range_str='3y'):
                     for i, ts in enumerate(ts_list):
                         c = closes[i] if i < len(closes) else None
                         if c is not None and c > 0:
-                            dt = pd.Timestamp(ts, unit='s', tz='UTC').tz_convert(ET).tz_localize(None).normalize()
+                            dt = pd.Timestamp(ts, unit='s', tz='UTC').tz_convert(tz_target).tz_localize(None).normalize()
                             rows.append({
                                 'Date': dt,
                                 'Open': float(opens[i]) if (i < len(opens) and opens[i]) else float(c),
@@ -131,41 +137,58 @@ def _fetch_yahoo_chart_df(symbol, range_str='3y'):
                             })
                     if len(rows) >= 80:
                         df = pd.DataFrame(rows).set_index('Date').sort_index()
-                        return df[~df.index.duplicated(keep='last')]
+                        df = df[~df.index.duplicated(keep='last')]
+                        return df, meta
         except Exception:
             continue
-    return None
+    return None, {}
 
-def fetch_ohlcv_history(ticker, is_us=False):
-    headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'}
-    if not is_us:
-        try:
-            url = f"https://fchart.stock.naver.com/sise.nhn?symbol={ticker}&timeframe=day&count=850&requestType=0"
-            res = requests.get(url, headers=headers, timeout=3)
-            if res.status_code == 200:
-                root = ET.fromstring(res.content)
-                rows = []
-                for item in root.findall('.//item'):
-                    parts = item.attrib.get('data', '').split('|')
-                    if len(parts) >= 6:
-                        dt = pd.to_datetime(parts[0], format='%Y%m%d', errors='coerce')
-                        c = parse_float_safe(parts[4])
-                        if pd.notna(dt) and c > 0:
-                            rows.append({
-                                'Date': dt,
-                                'Open': parse_float_safe(parts[1], c) or c,
-                                'High': parse_float_safe(parts[2], c) or c,
-                                'Low': parse_float_safe(parts[3], c) or c,
-                                'Close': c,
-                                'Volume': parse_float_safe(parts[5], 0)
-                            })
-                if len(rows) >= 80:
-                    df = pd.DataFrame(rows).set_index('Date').sort_index()
-                    return df[~df.index.duplicated(keep='last')]
-        except Exception:
-            pass
-        return None
-    return _fetch_yahoo_chart_df(ticker, range_str='3y')
+def fetch_ohlcv_history_raw(ticker, is_us=False):
+    """스레드 안전 순수 데이터 수집 함수 (Streamlit 캐시 호출 없음)"""
+    if is_us:
+        df, meta = _fetch_yahoo_chart_raw(ticker, range_str='3y', tz_target=ET)
+        return df, meta
+
+    # 국내주식 1순위: 네이버 일봉 차트
+    headers = {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+        'Referer': f'https://finance.naver.com/item/main.naver?code={ticker}'
+    }
+    try:
+        url = f"https://fchart.stock.naver.com/sise.nhn?symbol={ticker}&timeframe=day&count=850&requestType=0"
+        res = requests.get(url, headers=headers, timeout=3)
+        if res.status_code == 200 and b'<item' in res.content:
+            text = res.content.decode('euc-kr', errors='ignore')
+            matches = re.findall(r'data="([^"]+)"', text)
+            rows = []
+            for m in matches:
+                parts = m.split('|')
+                if len(parts) >= 6:
+                    dt = pd.to_datetime(parts[0], format='%Y%m%d', errors='coerce')
+                    c = parse_float_safe(parts[4])
+                    if pd.notna(dt) and c > 0:
+                        rows.append({
+                            'Date': dt,
+                            'Open': parse_float_safe(parts[1], c) or c,
+                            'High': parse_float_safe(parts[2], c) or c,
+                            'Low': parse_float_safe(parts[3], c) or c,
+                            'Close': c,
+                            'Volume': parse_float_safe(parts[5], 0)
+                        })
+            if len(rows) >= 80:
+                df = pd.DataFrame(rows).set_index('Date').sort_index()
+                return df[~df.index.duplicated(keep='last')], {}
+    except Exception:
+        pass
+
+    # 국내주식 2순위: 야후 파이낸스 코스피(.KS) -> 코스닥(.KQ) 자동 폴백 (해외 IP 차단 우회)
+    for suffix in ['.KS', '.KQ']:
+        df, meta = _fetch_yahoo_chart_raw(f"{ticker}{suffix}", range_str='3y', tz_target=KST)
+        if df is not None and len(df) >= 80:
+            meta['_krx_symbol'] = f"{ticker}{suffix}"
+            return df, meta
+
+    return None, {}
 
 @st.cache_data(ttl=120)
 def get_realtime_usdkrw():
@@ -200,27 +223,16 @@ def load_macro_features(is_us=False):
         if is_us else
         {'SOXX': 'M1_Ret', 'QQQ': 'M2_Ret', 'KRW=X': 'M3_Ret'}
     )
-
-    def fetch_one_macro(sym, col_name):
-        m = _fetch_yahoo_chart_df(sym, range_str='3y')
+    macro_df = pd.DataFrame()
+    for sym, col_name in symbols.items():
+        m, _ = _fetch_yahoo_chart_raw(sym, range_str='3y', tz_target=ET)
         if m is not None and not m.empty:
             s = m['Close'].pct_change(1)
             s.name = col_name
-            return s
-        return None
-
-    macro_df = pd.DataFrame()
-    with ThreadPoolExecutor(max_workers=4) as ex:
-        futs = [ex.submit(fetch_one_macro, sym, col) for sym, col in symbols.items()]
-        for fut in as_completed(futs):
-            s = fut.result()
-            if s is not None:
-                macro_df = macro_df.join(s, how='outer') if not macro_df.empty else s.to_frame()
-
+            macro_df = macro_df.join(s, how='outer') if not macro_df.empty else s.to_frame()
     return macro_df.sort_index()
 
-@st.cache_data(ttl=86400)
-def resolve_naver_us_code(ticker):
+def resolve_naver_us_code_raw(ticker):
     headers = {'User-Agent': 'Mozilla/5.0'}
     try:
         url = f"https://ac.stock.naver.com/ac?q={quote(ticker)}&target=stock"
@@ -235,6 +247,10 @@ def resolve_naver_us_code(ticker):
     except Exception:
         pass
     return f"{ticker}.O"
+
+@st.cache_data(ttl=86400)
+def resolve_naver_us_code(ticker):
+    return resolve_naver_us_code_raw(ticker)
 
 def classify_headline(title):
     lower_title = title.lower()
@@ -399,7 +415,7 @@ def fetch_realtime_news(ticker, stock_name, is_us=False, limit=8):
     sentiment_score = (pos_hits - neg_hits) / total_hits if total_hits > 0 else 0.0
     return articles, sentiment_score, pos_hits, neg_hits
 
-def get_realtime_krx(code, fallback_close=0):
+def get_realtime_krx(code, fallback_close=0, name_hint=None):
     headers = {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
         'Referer': f'https://m.stock.naver.com/domestic/stock/{code}/total'
@@ -416,7 +432,7 @@ def get_realtime_krx(code, fallback_close=0):
                 low_p = int(parse_float_safe(data.get('lowPrice'), now_p)) or now_p
                 vol = int(parse_float_safe(data.get('accumulatedTradingVolume'), 0))
                 return {
-                    'Name': data.get('stockName', code),
+                    'Name': data.get('stockName') or name_hint or code,
                     'Open': open_p,
                     'High': max(high_p, now_p),
                     'Low': min(low_p, now_p) if low_p > 0 else now_p,
@@ -428,15 +444,42 @@ def get_realtime_krx(code, fallback_close=0):
     except Exception:
         pass
 
+    # 네이버 실시간 API가 해외 IP로 차단될 경우 야후 파이낸스(.KS/.KQ) 실시간 시세 폴백
+    for suffix in ['.KS', '.KQ']:
+        try:
+            url = f"https://query2.finance.yahoo.com/v8/finance/chart/{code}{suffix}?interval=1d&range=1d"
+            res = requests.get(url, headers={'User-Agent': 'Mozilla/5.0'}, timeout=2)
+            if res.status_code == 200:
+                result = res.json().get('chart', {}).get('result')
+                if result:
+                    meta = result[0].get('meta', {})
+                    now_p = int(round(parse_float_safe(meta.get('regularMarketPrice'))))
+                    if now_p > 0:
+                        open_p = int(round(parse_float_safe(meta.get('regularMarketOpen'), now_p))) or now_p
+                        high_p = int(round(parse_float_safe(meta.get('regularMarketDayHigh'), now_p))) or now_p
+                        low_p = int(round(parse_float_safe(meta.get('regularMarketDayLow'), now_p))) or now_p
+                        return {
+                            'Name': name_hint or meta.get('shortName') or code,
+                            'Open': open_p,
+                            'High': max(high_p, now_p),
+                            'Low': min(low_p, now_p) if low_p > 0 else now_p,
+                            'Close': now_p,
+                            'Volume': int(meta.get('regularMarketVolume') or 0),
+                            'source': 'Yahoo KRX 시세',
+                            'session': '정규장'
+                        }
+        except Exception:
+            continue
+
     p = int(fallback_close)
-    return {'Name': code, 'Open': p, 'High': p, 'Low': p, 'Close': p, 'Volume': 0, 'source': '기준 종가', 'session': '마감'}
+    return {'Name': name_hint or code, 'Open': p, 'High': p, 'Low': p, 'Close': p, 'Volume': 0, 'source': '기준 종가', 'session': '마감'}
 
 def get_realtime_us(ticker, fallback_close=0.0):
     headers = {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
         'Referer': 'https://m.stock.naver.com/'
     }
-    naver_code = resolve_naver_us_code(ticker)
+    naver_code = resolve_naver_us_code_raw(ticker)
     candidate_codes = [naver_code] if '.' in naver_code else [f"{ticker}.O", f"{ticker}.N", f"{ticker}.A", ticker]
     now_et = datetime.now(ET)
     now_et_t = now_et.time()
@@ -589,20 +632,19 @@ def fmt_price(price, is_us, usdkrw=None):
         return f"{usd_str} ({krw_val:,}원)"
     return usd_str
 
-@st.cache_resource(ttl=3600)
-def build_cached_models(ticker, is_us, session_key, is_post_close_weekday, today_str):
-    df = fetch_ohlcv_history(ticker, is_us=is_us)
+def train_models_from_df(df, macro_df, is_us, is_post_close_weekday, today_str, rt_today=None):
+    """순수 학습 함수 (스레드 안전, 메인 스레드에서 빠른 실행)"""
     if df is None or len(df) < 80:
         return None
 
+    df = df.copy()
     df['Open'] = np.where(df['Open'] <= 0, df['Close'], df['Open'])
     df['High'] = np.where(df['High'] <= 0, df['Close'], df['High'])
     df['Low'] = np.where(df['Low'] <= 0, df['Close'], df['Low'])
 
     today_ts = pd.Timestamp(today_str)
-    if is_post_close_weekday:
-        rt_close = get_realtime_us(ticker, df['Close'].iloc[-1]) if is_us else get_realtime_krx(ticker, df['Close'].iloc[-1])
-        df.loc[today_ts] = [rt_close['Open'], rt_close['High'], rt_close['Low'], rt_close['Close'], rt_close['Volume']]
+    if is_post_close_weekday and rt_today and rt_today.get('Close', 0) > 0:
+        df.loc[today_ts] = [rt_today['Open'], rt_today['High'], rt_today['Low'], rt_today['Close'], rt_today['Volume']]
     else:
         df = df[df.index < today_ts]
 
@@ -641,11 +683,10 @@ def build_cached_models(ticker, is_us, session_key, is_post_close_weekday, today
     df['Lower_Shadow'] = (np.minimum(df['Open'], df['Close']) - df['Low']) / df['Close']
     df['DayOfWeek'] = df.index.dayofweek
 
-    macro_df = load_macro_features(is_us=is_us)
     macro_cols = ['M1_Ret', 'M2_Ret', 'M3_Ret', 'M4_Ret'] if is_us else ['M1_Ret', 'M2_Ret', 'M3_Ret']
 
     for col in macro_cols:
-        if col in macro_df.columns:
+        if macro_df is not None and col in macro_df.columns:
             s = macro_df[col].shift(1) if is_us else macro_df[col]
             df[col] = s.reindex(df.index).ffill().fillna(0.0)
         else:
@@ -665,7 +706,7 @@ def build_cached_models(ticker, is_us, session_key, is_post_close_weekday, today
 
     base_row = df[features].iloc[[-1]].fillna(0).copy()
     for col in macro_cols:
-        if col in macro_df.columns and not macro_df[col].dropna().empty:
+        if macro_df is not None and col in macro_df.columns and not macro_df[col].dropna().empty:
             base_row[col] = float(macro_df[col].dropna().iloc[-1])
 
     base_close = float(df['Close'].iloc[-1])
@@ -705,6 +746,17 @@ def build_cached_models(ticker, is_us, session_key, is_post_close_weekday, today
         )
 
     return preds, base_close, mae_pct, macro_summary
+
+@st.cache_resource(ttl=3600)
+def build_cached_models(ticker, is_us, session_key, is_post_close_weekday, today_str):
+    df, _ = fetch_ohlcv_history_raw(ticker, is_us=is_us)
+    if df is None or len(df) < 80:
+        return None
+    rt_today = None
+    if is_post_close_weekday:
+        rt_today = get_realtime_us(ticker, df['Close'].iloc[-1]) if is_us else get_realtime_krx(ticker, df['Close'].iloc[-1])
+    macro_df = load_macro_features(is_us=is_us)
+    return train_models_from_df(df, macro_df, is_us, is_post_close_weekday, today_str, rt_today=rt_today)
 
 @st.fragment(run_every=5)
 def render_live_prediction_fragment(ticker, is_us, selected_name_hint, show_krw, auto_open_predict, use_news_weight):
@@ -746,13 +798,17 @@ def _render_prediction_body(ticker, is_us, selected_name_hint, show_krw, auto_op
 
         result = build_cached_models(ticker, is_us, session_key, is_post_close_weekday, now_local.strftime('%Y-%m-%d'))
         if result is None:
-            st.warning(f"`{ticker}` 데이터를 불러올 수 없거나 상장 기간이 너무 짧습니다(80거래일 미만). 티커를 다시 확인해주세요.")
+            st.warning(f"`{ticker}` 데이터를 불러올 수 없거나 상장 기간이 너무 짧습니다(80거래일 미만). 종목코드를 다시 확인해주세요.")
             return
 
         preds, base_close, mae_pct, macro_summary = result
         usdkrw_rate = get_realtime_usdkrw() if (is_us and show_krw) else None
 
-        rt = get_realtime_us(ticker, fallback_close=base_close) if is_us else get_realtime_krx(ticker, fallback_close=base_close)
+        rt = (
+            get_realtime_us(ticker, fallback_close=base_close)
+            if is_us else
+            get_realtime_krx(ticker, fallback_close=base_close, name_hint=selected_name_hint)
+        )
         stock_title = rt['Name'] if rt['Name'] != ticker else selected_name_hint
         articles, news_score, pos_cnt, neg_cnt = fetch_realtime_news(ticker, stock_title, is_us=is_us, limit=8)
 
@@ -945,7 +1001,6 @@ else:
     )
     scan_is_us = "미국" in scan_market
     s_now_local, s_target_date, s_is_intraday, s_is_post_close, s_progress, _ = get_session_info(scan_is_us)
-    s_session_key = f"{scan_is_us}_{s_target_date}_{s_is_post_close}"
 
     if scan_is_us:
         s_close_kst = datetime.combine(s_target_date, time(16, 0), tzinfo=ET).astimezone(KST)
@@ -960,17 +1015,61 @@ else:
     if st.button("🚀 핵심 30종목 AI 일괄 분석 & TOP 10 산출", type="primary", use_container_width=True, key="btn_run_top10"):
         universe_list = SCAN_US_LIST if scan_is_us else SCAN_KRX_LIST
         today_str = s_now_local.strftime('%Y-%m-%d')
+        total_cnt = len(universe_list)
 
-        load_macro_features(is_us=scan_is_us)
-        prog_bar = st.progress(0, text="매크로 지표 준비 완료 · 30개 종목 AI 학습 및 실시간 시세 스캔 시작...")
+        prog_bar = st.progress(0, text="1단계: 매크로 시장 지표 로딩 중...")
+        macro_df = load_macro_features(is_us=scan_is_us)
 
-        def score_single(name, tk):
+        # 스레드에서는 Streamlit 캐시 함수 없이 순수 네트워크 요청만 병렬 수행 (교착 상태 방지)
+        def fetch_bundle_pure(name, tk):
             try:
-                res = build_cached_models(tk, scan_is_us, s_session_key, s_is_post_close, today_str)
-                if res is None:
+                df, meta = fetch_ohlcv_history_raw(tk, is_us=scan_is_us)
+                if df is None or len(df) < 80:
                     return None
+                fallback_c = float(df['Close'].iloc[-1])
+                if scan_is_us:
+                    rt = get_realtime_us(tk, fallback_close=fallback_c)
+                    if rt['source'] == '기준 종가' and meta.get('regularMarketPrice'):
+                        mp = parse_float_safe(meta.get('regularMarketPrice'))
+                        if mp > 0:
+                            rt['Close'] = mp
+                            rt['Open'] = mp
+                else:
+                    rt = get_realtime_krx(tk, fallback_close=fallback_c, name_hint=name)
+                return {'name': name, 'ticker': tk, 'df': df, 'rt': rt}
+            except Exception:
+                return None
+
+        fetched_bundles = []
+        done_fetch = 0
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            futures = {executor.submit(fetch_bundle_pure, name, tk): tk for name, tk in universe_list}
+            for fut in as_completed(futures):
+                done_fetch += 1
+                b = fut.result()
+                if b is not None:
+                    fetched_bundles.append(b)
+                prog_bar.progress(
+                    (done_fetch / total_cnt) * 0.6,
+                    text=f"2단계: 종목 데이터 및 실시간 시세 수집 중... ({done_fetch}/{total_cnt})"
+                )
+
+        # 메인 스레드에서 빠른 순차 AI 학습 (OpenMP 충돌 방지)
+        results = []
+        valid_cnt = len(fetched_bundles)
+        for idx, b in enumerate(fetched_bundles, start=1):
+            prog_bar.progress(
+                0.6 + (idx / max(1, valid_cnt)) * 0.4,
+                text=f"3단계: AI 머신러닝 예측 계산 중... ({idx}/{valid_cnt})"
+            )
+            try:
+                res = train_models_from_df(
+                    b['df'], macro_df, scan_is_us, s_is_post_close, today_str, rt_today=b['rt']
+                )
+                if res is None:
+                    continue
                 preds, base_close, mae_pct, _ = res
-                rt = get_realtime_us(tk, fallback_close=base_close) if scan_is_us else get_realtime_krx(tk, fallback_close=base_close)
+                rt = b['rt']
                 now_p = rt['Close'] if rt['Close'] > 0 else base_close
                 has_ext = scan_is_us and (not s_is_intraday) and (abs(now_p - base_close) > 1e-4)
 
@@ -986,32 +1085,18 @@ else:
                 exp_ret_now = ((pred_close - now_p) / now_p) * 100
                 exp_ret_prev = ((pred_close - base_close) / base_close) * 100
 
-                return {
-                    'name': name,
-                    'ticker': tk,
+                results.append({
+                    'name': b['name'],
+                    'ticker': b['ticker'],
                     'base_close': base_close,
                     'now_p': now_p,
                     'pred_close': pred_close,
                     'exp_ret_now': exp_ret_now,
                     'exp_ret_prev': exp_ret_prev,
                     'mae_pct': mae_pct,
-                    'session': rt.get('session', '기준')
-                }
+                })
             except Exception:
-                return None
-
-        results = []
-        total_cnt = len(universe_list)
-        done_cnt = 0
-
-        with ThreadPoolExecutor(max_workers=6) as executor:
-            futures = {executor.submit(score_single, name, tk): tk for name, tk in universe_list}
-            for fut in as_completed(futures):
-                done_cnt += 1
-                item = fut.result()
-                if item is not None:
-                    results.append(item)
-                prog_bar.progress(done_cnt / total_cnt, text=f"AI 분석 진행 중... ({done_cnt}/{total_cnt} 종목 완료)")
+                continue
 
         prog_bar.empty()
         results.sort(key=lambda x: x['exp_ret_now'], reverse=True)
