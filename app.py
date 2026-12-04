@@ -49,41 +49,24 @@ SCAN_KRX_UNIVERSE = {
     "삼성전자": "005930", "SK하이닉스": "000660", "LG에너지솔루션": "373220",
     "삼성바이오로직스": "207940", "현대차": "005380", "기아": "000270",
     "셀트리온": "068270", "KB금융": "105560", "신한지주": "055550",
-    "하나금융지주": "086790", "메리츠금융지주": "138040", "삼성물산": "028260",
     "NAVER": "035420", "카카오": "035720", "POSCO홀딩스": "005490",
-    "포스코퓨처엠": "003670", "삼성SDI": "006400", "LG화학": "051910",
-    "현대모비스": "012330", "한화에어로스페이스": "012450", "현대로템": "064350",
-    "LIG넥스원": "079550", "한국항공우주": "047810", "한화시스템": "272210",
-    "HD현대중공업": "329180", "한화오션": "042660", "HD한국조선해양": "009540",
-    "두산에너빌리티": "034020", "HD현대일렉트릭": "267260", "효성중공업": "298040",
-    "LS ELECTRIC": "010120", "알테오젠": "196170", "에코프로비엠": "247540",
-    "에코프로": "086520", "HLB": "028300", "리가켐바이오": "141080",
-    "삼천당제약": "000250", "유한양행": "000100", "한미약품": "128940",
+    "삼성SDI": "006400", "LG화학": "051910", "현대모비스": "012330",
+    "한화에어로스페이스": "012450", "현대로템": "064350", "LIG넥스원": "079550",
+    "HD현대중공업": "329180", "한화오션": "042660", "두산에너빌리티": "034020",
+    "HD현대일렉트릭": "267260", "알테오젠": "196170", "에코프로비엠": "247540",
     "한미반도체": "042700", "리노공업": "058470", "이수페타시스": "007660",
-    "제주반도체": "080220", "테크윙": "089030", "HPSP": "403870",
-    "주성엔지니어링": "036930", "가온칩스": "399720", "하나마이크론": "067310",
-    "삼성전기": "009150", "LG이노텍": "011070", "LG전자": "066570",
-    "크래프톤": "259960", "하이브": "352820", "대한항공": "003490",
-    "HMM": "011200", "고려아연": "010130", "아모레퍼시픽": "090430",
-    "삼양식품": "003230", "한컴위드": "054920", "레인보우로보틱스": "277810"
+    "제주반도체": "080220", "삼성전기": "009150", "크래프톤": "259960"
 }
 
 SCAN_US_UNIVERSE = {
     "NVIDIA": "NVDA", "Apple": "AAPL", "Microsoft": "MSFT", "Amazon": "AMZN",
     "Alphabet": "GOOGL", "Meta": "META", "Tesla": "TSLA", "Broadcom": "AVGO",
     "AMD": "AMD", "TSMC": "TSM", "Micron": "MU", "Qualcomm": "QCOM",
-    "ARM": "ARM", "ASML": "ASML", "Intel": "INTC", "Applied Materials": "AMAT",
-    "Lam Research": "LRCX", "Super Micro": "SMCI", "Palantir": "PLTR", "Oracle": "ORCL",
-    "Salesforce": "CRM", "ServiceNow": "NOW", "Snowflake": "SNOW", "Datadog": "DDOG",
-    "CrowdStrike": "CRWD", "Palo Alto Networks": "PANW", "Cloudflare": "NET", "Zscaler": "ZS",
-    "Netflix": "NFLX", "Coinbase": "COIN", "MicroStrategy": "MSTR", "Robinhood": "HOOD",
-    "IonQ": "IONQ", "Rigetti": "RGTI", "D-Wave Quantum": "QBTS", "SEALSQ": "LAES",
-    "Rocket Lab": "RKLB", "AST SpaceMobile": "ASTS", "Intuitive Machines": "LUNR", "Joby Aviation": "JOBY",
-    "GE Vernova": "GEV", "Vistra": "VST", "Constellation Energy": "CEG", "Oklo": "OKLO",
-    "NuScale Power": "SMR", "Eli Lilly": "LLY", "Novo Nordisk": "NVO", "UnitedHealth": "UNH",
-    "JPMorgan": "JPM", "Bank of America": "BAC", "Visa": "V", "Mastercard": "MA",
-    "Walmart": "WMT", "Costco": "COST", "Exxon Mobil": "XOM", "Chevron": "CVX",
-    "SOXL (반도체3배)": "SOXL", "TQQQ (나스닥3배)": "TQQQ", "QQQ (나스닥100)": "QQQ", "SPY (S&P500)": "SPY"
+    "ARM": "ARM", "ASML": "ASML", "Intel": "INTC", "Palantir": "PLTR",
+    "Oracle": "ORCL", "Netflix": "NFLX", "Coinbase": "COIN", "MicroStrategy": "MSTR",
+    "IonQ": "IONQ", "SEALSQ": "LAES", "Rocket Lab": "RKLB", "GE Vernova": "GEV",
+    "Vistra": "VST", "Eli Lilly": "LLY", "SOXL (반도체3배)": "SOXL",
+    "TQQQ (나스닥3배)": "TQQQ", "QQQ (나스닥100)": "QQQ", "SPY (S&P500)": "SPY"
 }
 
 @st.cache_data(ttl=86400)
@@ -137,21 +120,49 @@ def parse_float_safe(val, default=0.0):
     except ValueError:
         return default
 
-def fetch_ohlcv_history(ticker, is_us=False, start_date='2023-01-01'):
-    try:
-        df = fdr.DataReader(ticker, start_date)[['Open', 'High', 'Low', 'Close', 'Volume']].copy()
-        df = df[df['Close'] > 0]
-        if len(df) >= 80:
-            df.index = pd.to_datetime(df.index).tz_localize(None).normalize()
-            return df[~df.index.duplicated(keep='last')].sort_index()
-    except Exception:
-        pass
+def _fetch_yahoo_chart_df(symbol, range_str='3y'):
+    headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'}
+    for host in ['query2.finance.yahoo.com', 'query1.finance.yahoo.com']:
+        try:
+            url = f"https://{host}/v8/finance/chart/{quote(symbol)}?range={range_str}&interval=1d"
+            res = requests.get(url, headers=headers, timeout=3)
+            if res.status_code == 200:
+                result = res.json().get('chart', {}).get('result')
+                if result:
+                    ts_list = result[0].get('timestamp') or []
+                    q = (result[0].get('indicators', {}).get('quote') or [{}])[0]
+                    opens = q.get('open') or []
+                    highs = q.get('high') or []
+                    lows = q.get('low') or []
+                    closes = q.get('close') or []
+                    vols = q.get('volume') or []
+                    rows = []
+                    for i, ts in enumerate(ts_list):
+                        c = closes[i] if i < len(closes) else None
+                        if c is not None and c > 0:
+                            dt = pd.Timestamp(ts, unit='s', tz='UTC').tz_convert(ET).tz_localize(None).normalize()
+                            rows.append({
+                                'Date': dt,
+                                'Open': float(opens[i]) if (i < len(opens) and opens[i]) else float(c),
+                                'High': float(highs[i]) if (i < len(highs) and highs[i]) else float(c),
+                                'Low': float(lows[i]) if (i < len(lows) and lows[i]) else float(c),
+                                'Close': float(c),
+                                'Volume': float(vols[i]) if (i < len(vols) and vols[i]) else 0.0
+                            })
+                    if len(rows) >= 80:
+                        df = pd.DataFrame(rows).set_index('Date').sort_index()
+                        return df[~df.index.duplicated(keep='last')]
+        except Exception:
+            continue
+    return None
 
+def fetch_ohlcv_history(ticker, is_us=False, start_date='2023-01-01'):
     headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'}
     if not is_us:
+        # 1순위: 네이버 일봉 차트 XML (가장 빠름)
         try:
             url = f"https://fchart.stock.naver.com/sise.nhn?symbol={ticker}&timeframe=day&count=850&requestType=0"
-            res = requests.get(url, headers=headers, timeout=5)
+            res = requests.get(url, headers=headers, timeout=3)
             if res.status_code == 200:
                 root = ET.fromstring(res.content)
                 rows = []
@@ -175,38 +186,20 @@ def fetch_ohlcv_history(ticker, is_us=False, start_date='2023-01-01'):
         except Exception:
             pass
     else:
-        for host in ['query2.finance.yahoo.com', 'query1.finance.yahoo.com']:
-            try:
-                url = f"https://{host}/v8/finance/chart/{quote(ticker)}?range=3y&interval=1d"
-                res = requests.get(url, headers=headers, timeout=5)
-                if res.status_code == 200:
-                    result = res.json().get('chart', {}).get('result')
-                    if result:
-                        ts_list = result[0].get('timestamp') or []
-                        q = (result[0].get('indicators', {}).get('quote') or [{}])[0]
-                        opens = q.get('open') or []
-                        highs = q.get('high') or []
-                        lows = q.get('low') or []
-                        closes = q.get('close') or []
-                        vols = q.get('volume') or []
-                        rows = []
-                        for i, ts in enumerate(ts_list):
-                            c = closes[i] if i < len(closes) else None
-                            if c is not None and c > 0:
-                                dt = pd.Timestamp(ts, unit='s', tz='UTC').tz_convert(ET).tz_localize(None).normalize()
-                                rows.append({
-                                    'Date': dt,
-                                    'Open': float(opens[i]) if (i < len(opens) and opens[i]) else float(c),
-                                    'High': float(highs[i]) if (i < len(highs) and highs[i]) else float(c),
-                                    'Low': float(lows[i]) if (i < len(lows) and lows[i]) else float(c),
-                                    'Close': float(c),
-                                    'Volume': float(vols[i]) if (i < len(vols) and vols[i]) else 0.0
-                                })
-                        if len(rows) >= 80:
-                            df = pd.DataFrame(rows).set_index('Date').sort_index()
-                            return df[~df.index.duplicated(keep='last')]
-            except Exception:
-                continue
+        # 1순위: 야후 차트 JSON API 직접 호출 (fdr 대기 지연 방지)
+        df_y = _fetch_yahoo_chart_df(ticker, range_str='3y')
+        if df_y is not None:
+            return df_y
+
+    # 2순위 폴백: FinanceDataReader
+    try:
+        df = fdr.DataReader(ticker, start_date)[['Open', 'High', 'Low', 'Close', 'Volume']].copy()
+        df = df[df['Close'] > 0]
+        if len(df) >= 80:
+            df.index = pd.to_datetime(df.index).tz_localize(None).normalize()
+            return df[~df.index.duplicated(keep='last')].sort_index()
+    except Exception:
+        pass
 
     return None
 
@@ -215,7 +208,7 @@ def get_realtime_usdkrw():
     headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'}
     try:
         url = "https://api.stock.naver.com/marketindex/exchange/FX_USDKRW"
-        res = requests.get(url, headers=headers, timeout=3)
+        res = requests.get(url, headers=headers, timeout=2)
         if res.status_code == 200:
             data = res.json()
             info = data.get('exchangeInfo') or data
@@ -226,23 +219,11 @@ def get_realtime_usdkrw():
         pass
 
     try:
-        res = requests.get("https://open.er-api.com/v6/latest/USD", timeout=3)
+        res = requests.get("https://open.er-api.com/v6/latest/USD", timeout=2)
         if res.status_code == 200:
             rate = parse_float_safe(res.json().get('rates', {}).get('KRW'))
             if rate > 500:
                 return rate
-    except Exception:
-        pass
-
-    try:
-        url = "https://query2.finance.yahoo.com/v8/finance/chart/KRW=X?interval=1m&range=1d"
-        res = requests.get(url, headers=headers, timeout=3)
-        if res.status_code == 200:
-            result = res.json().get('chart', {}).get('result')
-            if result:
-                rate = parse_float_safe(result[0].get('meta', {}).get('regularMarketPrice'))
-                if rate > 500:
-                    return rate
     except Exception:
         pass
 
@@ -253,18 +234,25 @@ def load_macro_features(is_us=False):
     symbols = (
         {'QQQ': 'M1_Ret', 'SOXX': 'M2_Ret', '^VIX': 'M3_Ret', '^TNX': 'M4_Ret'}
         if is_us else
-        {'SOXX': 'M1_Ret', 'QQQ': 'M2_Ret', 'USD/KRW': 'M3_Ret'}
+        {'SOXX': 'M1_Ret', 'QQQ': 'M2_Ret', 'KRW=X': 'M3_Ret'}
     )
+
+    def fetch_one_macro(sym, col_name):
+        m = _fetch_yahoo_chart_df(sym, range_str='3y')
+        if m is not None and not m.empty:
+            s = m['Close'].pct_change(1)
+            s.name = col_name
+            return s
+        return None
+
     macro_df = pd.DataFrame()
-    for sym, col_name in symbols.items():
-        try:
-            m = fdr.DataReader(sym, '2023-01-01')[['Close']].copy()
-            m.index = pd.to_datetime(m.index).tz_localize(None).normalize()
-            m = m[~m.index.duplicated(keep='last')].sort_index()
-            m[col_name] = m['Close'].pct_change(1)
-            macro_df = macro_df.join(m[[col_name]], how='outer') if not macro_df.empty else m[[col_name]]
-        except Exception:
-            continue
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        futs = [ex.submit(fetch_one_macro, sym, col) for sym, col in symbols.items()]
+        for fut in as_completed(futs):
+            s = fut.result()
+            if s is not None:
+                macro_df = macro_df.join(s, how='outer') if not macro_df.empty else s.to_frame()
+
     return macro_df.sort_index()
 
 @st.cache_data(ttl=86400)
@@ -272,7 +260,7 @@ def resolve_naver_us_code(ticker):
     headers = {'User-Agent': 'Mozilla/5.0'}
     try:
         url = f"https://ac.stock.naver.com/ac?q={quote(ticker)}&target=stock"
-        res = requests.get(url, headers=headers, timeout=3)
+        res = requests.get(url, headers=headers, timeout=2)
         if res.status_code == 200:
             items = res.json().get('items', [])
             for item in items:
@@ -345,7 +333,7 @@ def fetch_realtime_news(ticker, stock_name, is_us=False, limit=8):
     if not is_us:
         try:
             url = f"https://m.stock.naver.com/api/news/stock/{ticker}?pageSize={limit}&page=1"
-            res = requests.get(url, headers=naver_headers, timeout=4)
+            res = requests.get(url, headers=naver_headers, timeout=3)
             if res.status_code == 200:
                 raw_items.extend(_parse_naver_news_payload(res.json(), default_press='네이버증권'))
         except Exception:
@@ -360,7 +348,7 @@ def fetch_realtime_news(ticker, stock_name, is_us=False, limit=8):
                 f"https://api.stock.naver.com/news/integration/{code}"
             ]:
                 try:
-                    res = requests.get(api_url, headers=naver_headers, timeout=3)
+                    res = requests.get(api_url, headers=naver_headers, timeout=2)
                     if res.status_code == 200:
                         parsed = _parse_naver_news_payload(res.json(), default_press='네이버해외', world_code=code)
                         if parsed:
@@ -379,7 +367,7 @@ def fetch_realtime_news(ticker, stock_name, is_us=False, limit=8):
                     try:
                         y_url = f"https://{host}/v1/finance/search"
                         params = {'q': q_term, 'quotesCount': 1, 'newsCount': limit}
-                        res = requests.get(y_url, params=params, headers=web_headers, timeout=4)
+                        res = requests.get(y_url, params=params, headers=web_headers, timeout=3)
                         if res.status_code == 200:
                             news_list = res.json().get('news', [])
                             for n in news_list:
@@ -403,7 +391,7 @@ def fetch_realtime_news(ticker, stock_name, is_us=False, limit=8):
             q_str = f"{ticker} stock" if is_us else f"{stock_name} 주가"
             hl_param = "hl=en-US&gl=US&ceid=US:en" if is_us else "hl=ko&gl=KR&ceid=KR:ko"
             rss_url = f"https://news.google.com/rss/search?q={quote(q_str)}&{hl_param}"
-            res = requests.get(rss_url, headers=web_headers, timeout=4)
+            res = requests.get(rss_url, headers=web_headers, timeout=3)
             if res.status_code == 200:
                 root = ET.fromstring(res.content)
                 for item in root.findall('.//item')[:limit]:
@@ -723,23 +711,22 @@ def build_cached_models(ticker, is_us, session_key, is_post_close_weekday, today
 
     X = train_df[features]
     sample_weights = np.linspace(0.4, 1.6, len(X))
-    split = int(len(X) * 0.85)
-
-    val_m = HistGradientBoostingRegressor(loss='absolute_error', max_depth=5, learning_rate=0.04, max_iter=200, early_stopping=True, random_state=42)
-    val_m.fit(X.iloc[:split], train_df['T_Close'].iloc[:split], sample_weight=sample_weights[:split])
-    mae_pct = mean_absolute_error(train_df['T_Close'].iloc[split:], val_m.predict(X.iloc[split:])) * 100
 
     model_configs = {
-        'T_Open': HistGradientBoostingRegressor(loss='absolute_error', max_depth=5, learning_rate=0.04, max_iter=200, early_stopping=True, random_state=42),
-        'T_Close': HistGradientBoostingRegressor(loss='absolute_error', max_depth=5, learning_rate=0.04, max_iter=200, early_stopping=True, random_state=42),
-        'T_High': HistGradientBoostingRegressor(loss='quantile', quantile=0.82, max_depth=5, learning_rate=0.04, max_iter=200, early_stopping=True, random_state=42),
-        'T_Low': HistGradientBoostingRegressor(loss='quantile', quantile=0.18, max_depth=5, learning_rate=0.04, max_iter=200, early_stopping=True, random_state=42),
+        'T_Open': HistGradientBoostingRegressor(loss='absolute_error', max_depth=4, learning_rate=0.07, max_iter=80, early_stopping=False, random_state=42),
+        'T_Close': HistGradientBoostingRegressor(loss='absolute_error', max_depth=4, learning_rate=0.07, max_iter=80, early_stopping=False, random_state=42),
+        'T_High': HistGradientBoostingRegressor(loss='quantile', quantile=0.82, max_depth=4, learning_rate=0.07, max_iter=80, early_stopping=False, random_state=42),
+        'T_Low': HistGradientBoostingRegressor(loss='quantile', quantile=0.18, max_depth=4, learning_rate=0.07, max_iter=80, early_stopping=False, random_state=42),
     }
 
     preds = {}
     for col, model in model_configs.items():
         model.fit(X, train_df[col], sample_weight=sample_weights)
         preds[col] = float(model.predict(base_row)[0])
+
+    # 별도 모델 재학습 없이 최근 60거래일 기준 오차율 산출
+    recent_tail = min(60, len(X))
+    mae_pct = mean_absolute_error(train_df['T_Close'].iloc[-recent_tail:], model_configs['T_Close'].predict(X.iloc[-recent_tail:])) * 100
 
     if is_us:
         macro_summary = (
@@ -977,11 +964,11 @@ with tab_single:
 
 with tab_top10:
     st.subheader("AI 통계 기반 다음 장 상승 예측 TOP 10")
-    st.caption("시장별 핵심 60개 종목의 최근 3년 주가·수급·매크로 지표를 머신러닝으로 일괄 분석해 기대 상승률 상위 10개를 산출합니다.")
+    st.caption("시장별 핵심 30개 대표 종목의 최근 3년 주가·수급·매크로 지표를 머신러닝으로 일괄 분석해 기대 상승률 상위 10개를 산출합니다.")
 
     scan_market = st.radio(
         "스캔 시장 선택",
-        ["🇰🇷 국내주식 핵심 60선 (KRX)", "🇺🇸 미국주식 핵심 60선 (NASDAQ / NYSE)"],
+        ["🇰🇷 국내주식 핵심 30선 (KRX)", "🇺🇸 미국주식 핵심 30선 (NASDAQ / NYSE)"],
         index=default_market_idx,
         horizontal=True,
         key="scan_market"
@@ -1000,12 +987,12 @@ with tab_top10:
 
     st.info(f"📅 예측 목표 시점: **{target_desc}**")
 
-    if st.button("🚀 핵심 60종목 AI 일괄 분석 & TOP 10 산출", type="primary", use_container_width=True, key="btn_run_top10"):
+    if st.button("🚀 핵심 30종목 AI 일괄 분석 & TOP 10 산출", type="primary", use_container_width=True, key="btn_run_top10"):
         universe = SCAN_US_UNIVERSE if scan_is_us else SCAN_KRX_UNIVERSE
         today_str = s_now_local.strftime('%Y-%m-%d')
 
         load_macro_features(is_us=scan_is_us)
-        prog_bar = st.progress(0, text="매크로 지표 준비 완료 · 60개 종목 AI 학습 및 실시간 시세 스캔 시작...")
+        prog_bar = st.progress(0, text="매크로 지표 준비 완료 · 30개 종목 AI 학습 및 실시간 시세 스캔 시작...")
 
         def score_single(name, tk):
             try:
@@ -1047,7 +1034,7 @@ with tab_top10:
         total_cnt = len(universe)
         done_cnt = 0
 
-        with ThreadPoolExecutor(max_workers=4) as executor:
+        with ThreadPoolExecutor(max_workers=6) as executor:
             futures = {executor.submit(score_single, name, tk): tk for name, tk in universe.items()}
             for fut in as_completed(futures):
                 done_cnt += 1
