@@ -1,3 +1,4 @@
+import math
 import streamlit as st
 import streamlit.components.v1 as components
 import pandas as pd
@@ -11,7 +12,7 @@ from urllib.parse import quote
 from email.utils import parsedate_to_datetime
 from datetime import datetime, timedelta, time
 from zoneinfo import ZoneInfo
-from sklearn.ensemble import HistGradientBoostingRegressor
+from sklearn.ensemble import HistGradientBoostingRegressor, HistGradientBoostingClassifier
 from sklearn.metrics import mean_absolute_error
 
 st.set_page_config(page_title="한·미 주식 AI 장 마감 예측기", layout="centered")
@@ -23,6 +24,57 @@ st.markdown(
     div[data-stale="true"] {
         opacity: 1 !important;
         transition: none !important;
+    }
+    .prob-box {
+        border: 1px solid rgba(128, 128, 128, 0.28);
+        border-radius: 12px;
+        padding: 14px 16px;
+        margin: 10px 0 12px 0;
+        background: rgba(128, 128, 128, 0.04);
+        font-variant-numeric: tabular-nums;
+    }
+    .prob-header {
+        display: flex;
+        justify-content: space-between;
+        align-items: baseline;
+        margin-bottom: 8px;
+    }
+    .prob-up-text {
+        color: #d93025;
+        font-size: 21px;
+        font-weight: 800;
+    }
+    .prob-down-text {
+        color: #1976d2;
+        font-size: 21px;
+        font-weight: 800;
+    }
+    .prob-bar-wrap {
+        display: flex;
+        width: 100%;
+        height: 14px;
+        border-radius: 999px;
+        overflow: hidden;
+        background: rgba(128, 128, 128, 0.15);
+    }
+    .prob-bar-up {
+        background: linear-gradient(90deg, #ff5252, #d93025);
+        height: 100%;
+        transition: width 0.35s ease;
+    }
+    .prob-bar-down {
+        background: linear-gradient(90deg, #1976d2, #42a5f5);
+        height: 100%;
+        transition: width 0.35s ease;
+    }
+    .prob-sub {
+        margin-top: 7px;
+        font-size: 12.5px;
+        opacity: 0.78;
+        display: flex;
+        justify-content: space-between;
+        flex-wrap: wrap;
+        gap: 6px;
     }
     .live-kpi-grid {
         display: grid;
@@ -161,6 +213,54 @@ def parse_float_safe(val, default=0.0):
         return float(str(val).replace(',', '').strip())
     except ValueError:
         return default
+
+def _normal_cdf(z):
+    return 0.5 * (1.0 + math.erf(z / math.sqrt(2.0)))
+
+def calc_realtime_probabilities(
+    base_close, now_p, pred_close, rt, is_intraday, has_extended_quote,
+    progress, news_score, use_news_weight, base_prob_up, resid_std
+):
+    sigma = max(0.006, float(resid_std))
+    rem_factor = math.sqrt(max(0.08, 1.0 - progress)) if is_intraday else 1.0
+    rem_sigma = max(0.003, sigma * rem_factor)
+
+    # 1) 현재가 대비 마감 시 기대수익률 기반 확률
+    rem_ret = (pred_close - now_p) / max(1e-8, now_p)
+
+    # 2) 실시간 장중/장외 가격 탄력(모멘텀) 보정
+    live_momentum_z = 0.0
+    if is_intraday and rt.get('Open', 0) > 0:
+        intraday_move = (now_p - rt['Open']) / rt['Open']
+        day_span = rt['High'] - rt['Low']
+        range_pos = ((now_p - rt['Low']) / day_span - 0.5) if day_span > 0 else 0.0
+        live_momentum_z = (intraday_move / sigma) * 0.25 + range_pos * 0.30
+    elif has_extended_quote and base_close > 0:
+        ext_move = (now_p - base_close) / base_close
+        live_momentum_z = (ext_move / sigma) * 0.25
+
+    # 3) 실시간 뉴스 심리 보정
+    news_z = (news_score * 0.25) if use_news_weight else 0.0
+
+    # 전일 종가 대비 상승 마감(양전) 확률
+    total_ret = (pred_close - base_close) / max(1e-8, base_close)
+    z_vs_prev = (total_ret / rem_sigma) + (live_momentum_z * 0.5) + news_z
+    dist_prob_prev = _normal_cdf(z_vs_prev)
+    clf_weight = 0.20 if is_intraday else 0.40
+    prob_up_prev = float(np.clip(((clf_weight * base_prob_up) + ((1.0 - clf_weight) * dist_prob_prev)) * 100.0, 2.0, 98.0))
+    prob_down_prev = round(100.0 - prob_up_prev, 1)
+    prob_up_prev = round(100.0 - prob_down_prev, 1)
+
+    # 현재가 대비 마감까지 추가 상승/하락 확률
+    if abs(now_p - base_close) <= 1e-6 and not is_intraday:
+        prob_up_now, prob_down_now = prob_up_prev, prob_down_prev
+    else:
+        z_from_now = (rem_ret / rem_sigma) + live_momentum_z + news_z
+        prob_up_now = float(np.clip(_normal_cdf(z_from_now) * 100.0, 3.0, 97.0))
+        prob_down_now = round(100.0 - prob_up_now, 1)
+        prob_up_now = round(100.0 - prob_down_now, 1)
+
+    return prob_up_now, prob_down_now, prob_up_prev, prob_down_prev
 
 def _fetch_yahoo_chart_raw(symbol, range_str='3y', tz_target=ET):
     headers = {
@@ -751,6 +851,7 @@ def train_models_from_df(df, macro_df, is_us, is_post_close_weekday, today_str, 
     df['T_High'] = (df['High'].shift(-1) - df['Close']) / df['Close']
     df['T_Low'] = (df['Low'].shift(-1) - df['Close']) / df['Close']
     df['T_Close'] = (df['Close'].shift(-1) - df['Close']) / df['Close']
+    df['T_Up'] = (df['Close'].shift(-1) > df['Close']).astype(int)
     df = df.replace([np.inf, -np.inf], np.nan)
 
     features = [
@@ -765,7 +866,7 @@ def train_models_from_df(df, macro_df, is_us, is_post_close_weekday, today_str, 
             base_row[col] = float(macro_df[col].dropna().iloc[-1])
 
     base_close = float(df['Close'].iloc[-1])
-    train_df = df.iloc[:-1].dropna(subset=features + ['T_Open', 'T_High', 'T_Low', 'T_Close'])
+    train_df = df.iloc[:-1].dropna(subset=features + ['T_Open', 'T_High', 'T_Low', 'T_Close', 'T_Up'])
     if len(train_df) < 50:
         return None
 
@@ -784,8 +885,15 @@ def train_models_from_df(df, macro_df, is_us, is_post_close_weekday, today_str, 
         model.fit(X, train_df[col], sample_weight=sample_weights)
         preds[col] = float(model.predict(base_row)[0])
 
+    # 상승/하락 방향성 분류 모델
+    clf = HistGradientBoostingClassifier(max_depth=4, learning_rate=0.07, max_iter=80, early_stopping=False, random_state=42)
+    clf.fit(X, train_df['T_Up'], sample_weight=sample_weights)
+    base_prob_up = float(clf.predict_proba(base_row)[0][1])
+
     recent_tail = min(60, len(X))
-    mae_pct = mean_absolute_error(train_df['T_Close'].iloc[-recent_tail:], model_configs['T_Close'].predict(X.iloc[-recent_tail:])) * 100
+    recent_err = train_df['T_Close'].iloc[-recent_tail:] - model_configs['T_Close'].predict(X.iloc[-recent_tail:])
+    mae_pct = float(np.mean(np.abs(recent_err))) * 100.0
+    resid_std = max(0.006, float(np.std(recent_err)))
 
     if is_us:
         macro_summary = (
@@ -800,7 +908,7 @@ def train_models_from_df(df, macro_df, is_us, is_post_close_weekday, today_str, 
             f"환율 {float(base_row['M3_Ret'].iloc[0])*100:+.2f}%"
         )
 
-    return preds, base_close, mae_pct, macro_summary
+    return preds, base_close, mae_pct, macro_summary, base_prob_up, resid_std
 
 @st.cache_resource(ttl=3600)
 def build_cached_models(ticker, is_us, session_key, is_post_close_weekday, today_str):
@@ -820,7 +928,7 @@ def compute_live_snapshot(ticker, is_us, selected_name_hint, show_krw, use_news_
     if result is None:
         return None
 
-    preds, base_close, mae_pct, macro_summary = result
+    preds, base_close, mae_pct, macro_summary, base_prob_up, resid_std = result
     usdkrw_rate = get_realtime_usdkrw() if (is_us and show_krw) else None
     rt = (
         get_realtime_us(ticker, fallback_close=base_close)
@@ -853,6 +961,20 @@ def compute_live_snapshot(ticker, is_us, selected_name_hint, show_krw, use_news_
         pred_close = round_price(base_close * (1.0 + preds['T_Close'] + news_adj), is_us)
         pred_high = max(pred_open, pred_close, round_price(base_close * (1.0 + preds['T_High'] + max(0, news_adj)), is_us))
         pred_low = min(pred_open, pred_close, round_price(base_close * (1.0 + preds['T_Low'] + min(0, news_adj)), is_us))
+
+    prob_up_now, prob_down_now, prob_up_prev, prob_down_prev = calc_realtime_probabilities(
+        base_close=base_close,
+        now_p=rt['Close'],
+        pred_close=pred_close,
+        rt=rt,
+        is_intraday=is_intraday,
+        has_extended_quote=has_extended_quote,
+        progress=progress,
+        news_score=news_score,
+        use_news_weight=use_news_weight,
+        base_prob_up=base_prob_up,
+        resid_std=resid_std,
+    )
 
     weights = [0.0, 0.25, 0.40, 0.50, 0.62, 0.78, 0.92, 1.0]
     if not is_us:
@@ -891,6 +1013,7 @@ def compute_live_snapshot(ticker, is_us, selected_name_hint, show_krw, use_news_
         "close_label": close_label,
         "target_date": target_date,
         "is_intraday": is_intraday,
+        "has_extended_quote": has_extended_quote,
         "rt": rt,
         "base_close": base_close,
         "pred_open": pred_open,
@@ -904,6 +1027,10 @@ def compute_live_snapshot(ticker, is_us, selected_name_hint, show_krw, use_news_
         "news_score": news_score,
         "pos_cnt": pos_cnt,
         "neg_cnt": neg_cnt,
+        "prob_up_now": prob_up_now,
+        "prob_down_now": prob_down_now,
+        "prob_up_prev": prob_up_prev,
+        "prob_down_prev": prob_down_prev,
         "rows": rows,
         "valid_short_labels": valid_short_labels,
         "valid_prices": valid_prices,
@@ -933,12 +1060,23 @@ def _render_live_numbers_only(ticker, is_us, selected_name_hint, show_krw, use_n
     news_score = snap["news_score"]
     pos_cnt = snap["pos_cnt"]
     neg_cnt = snap["neg_cnt"]
+    prob_up = snap["prob_up_now"]
+    prob_down = snap["prob_down_now"]
+    prob_up_prev = snap["prob_up_prev"]
+    prob_down_prev = snap["prob_down_prev"]
 
     now_vs_prev_pct = ((rt['Close'] - base_close) / base_close) * 100
     total_ret_pct = ((pred_close - base_close) / base_close) * 100
     now_kst_str = datetime.now(KST).strftime('%Y-%m-%d %H:%M:%S')
     fx_caption = f" | 적용 환율: 1달러 = {usdkrw_rate:,.2f}원" if usdkrw_rate else ""
     live_badge = "🟢 5초 자동갱신 중 (화면 고정)" if is_auto else "⏸️ 수동 모드"
+
+    if snap["is_intraday"] or snap["has_extended_quote"]:
+        prob_basis = "기준: 현재가 대비 장 마감 추가 상승·하락 확률"
+        prob_prev_note = f"전일 종가 대비 양전 마감 확률: <b>{prob_up_prev:.1f}%</b> (하락 {prob_down_prev:.1f}%)"
+    else:
+        prob_basis = "기준: 다음 장 종가 상승·하락 마감 확률 (AI 분류기+매크로+뉴스)"
+        prob_prev_note = f"신호 판정: <b>{'상승 우위' if prob_up > 52 else ('하락 우위' if prob_down > 52 else '팽팽 (중립)')}</b>"
 
     if usdkrw_rate:
         now_krw = int(round(rt['Close'] * usdkrw_rate, -1))
@@ -979,6 +1117,20 @@ def _render_live_numbers_only(ticker, is_us, selected_name_hint, show_krw, use_n
     <h3 style="margin:6px 0 4px 0;">[{snap['stock_title']} ({ticker})] 목표: {snap['close_label']}</h3>
     <div style="font-size:13px;opacity:0.75;margin-bottom:8px;font-variant-numeric:tabular-nums;">
         {live_badge} | 마지막 동기화: {now_kst_str} KST ({rt['source']}){fx_caption} | {snap['macro_summary']}
+    </div>
+    <div class="prob-box">
+        <div class="prob-header">
+            <span class="prob-up-text">📈 오를 확률 {prob_up:.1f}%</span>
+            <span class="prob-down-text">내릴 확률 {prob_down:.1f}% 📉</span>
+        </div>
+        <div class="prob-bar-wrap">
+            <div class="prob-bar-up" style="width:{prob_up:.1f}%;"></div>
+            <div class="prob-bar-down" style="width:{prob_down:.1f}%;"></div>
+        </div>
+        <div class="prob-sub">
+            <span>{prob_basis}</span>
+            <span>{prob_prev_note}</span>
+        </div>
     </div>
     <div class="live-kpi-grid">
         <div class="live-kpi-card">
@@ -1113,9 +1265,8 @@ if page_mode == "📈 개별 종목 상세 예측":
     with c_live1:
         use_news_weight = st.checkbox("실시간 뉴스 호재/악재 점수 반영 (±1.2%)", value=True, key="use_news")
     with c_live2:
-        auto_live_refresh = st.checkbox("🔄 실시간 시세 자동 갱신 (5초마다)", value=True, key="auto_refresh")
+        auto_live_refresh = st.checkbox("🔄 실시간 시세·확률 자동 갱신 (5초마다)", value=True, key="auto_refresh")
 
-    # 미장 개장 카운트다운 배너 (5초 갱신 바깥에 1회만 렌더링해 깜빡임 없음)
     if is_us and auto_open_predict:
         now_local, target_date, _, _, _, _ = get_session_info(True)
         open_dt_et = datetime.combine(target_date, time(9, 30), tzinfo=ET)
@@ -1145,13 +1296,11 @@ if page_mode == "📈 개별 종목 상세 예측":
                 height=54,
             )
 
-    # 1) 상단 실시간 숫자 영역: 5초마다 텍스트만 즉시 교체
     if auto_live_refresh:
         render_live_numbers_fragment(ticker, is_us, selected_name_hint, show_krw, use_news_weight)
     else:
         _render_live_numbers_only(ticker, is_us, selected_name_hint, show_krw, use_news_weight, is_auto=False)
 
-    # 2) 하단 차트 및 뉴스 영역: 종목/옵션 변경 시에만 렌더링 (5초 주기 재그리기 제외)
     render_static_chart_and_news(ticker, is_us, selected_name_hint, show_krw, use_news_weight)
 
 else:
@@ -1232,7 +1381,7 @@ else:
                 )
                 if res is None:
                     continue
-                preds, base_close, mae_pct, _ = res
+                preds, base_close, mae_pct, _, base_prob_up, resid_std = res
                 rt = b['rt']
                 now_p = rt['Close'] if rt['Close'] > 0 else base_close
                 has_ext = scan_is_us and (not s_is_intraday) and (abs(now_p - base_close) > 1e-4)
@@ -1246,6 +1395,20 @@ else:
                 else:
                     pred_close = round_price(base_close * (1.0 + preds['T_Close']), scan_is_us)
 
+                prob_up_now, prob_down_now, _, _ = calc_realtime_probabilities(
+                    base_close=base_close,
+                    now_p=now_p,
+                    pred_close=pred_close,
+                    rt=rt,
+                    is_intraday=s_is_intraday,
+                    has_extended_quote=has_ext,
+                    progress=s_progress,
+                    news_score=0.0,
+                    use_news_weight=False,
+                    base_prob_up=base_prob_up,
+                    resid_std=resid_std,
+                )
+
                 exp_ret_now = ((pred_close - now_p) / now_p) * 100
                 exp_ret_prev = ((pred_close - base_close) / base_close) * 100
 
@@ -1257,6 +1420,8 @@ else:
                     'pred_close': pred_close,
                     'exp_ret_now': exp_ret_now,
                     'exp_ret_prev': exp_ret_prev,
+                    'prob_up': prob_up_now,
+                    'prob_down': prob_down_now,
                     'mae_pct': mae_pct,
                 })
             except Exception:
@@ -1290,8 +1455,8 @@ else:
                     "종목명 (티커)": f"{item['name']} ({item['ticker']})",
                     "현재가 (장외포함)": fmt_price(item['now_p'], scan_is_us, scan_usdkrw),
                     "마감 예측가": fmt_price(item['pred_close'], scan_is_us, scan_usdkrw),
+                    "오를 확률": f"{item.get('prob_up', 50.0):.1f}%",
                     "현재가 대비": f"{item['exp_ret_now']:+.2f}%",
-                    "전일종가 대비": f"{item['exp_ret_prev']:+.2f}%",
                     "오차범위": f"±{item['mae_pct']:.2f}%"
                 })
 
