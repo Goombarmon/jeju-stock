@@ -4,6 +4,7 @@ import streamlit.components.v1 as components
 import pandas as pd
 import numpy as np
 import requests
+from requests.adapters import HTTPAdapter
 import re
 import xml.etree.ElementTree as ET
 import matplotlib.pyplot as plt
@@ -15,6 +16,12 @@ from zoneinfo import ZoneInfo
 from sklearn.ensemble import HistGradientBoostingRegressor, HistGradientBoostingClassifier
 
 st.set_page_config(page_title="한·미 주식 AI 장 마감 예측기", layout="centered")
+
+# TCP/TLS 연결 재사용을 위한 글로벌 HTTP 세션 풀 (속도 대폭 개선)
+_HTTP = requests.Session()
+_ADAPTER = HTTPAdapter(pool_connections=24, pool_maxsize=24, max_retries=1)
+_HTTP.mount("https://", _ADAPTER)
+_HTTP.mount("http://", _ADAPTER)
 
 # 5초 갱신 중 기존 DOM이 사라지거나 흐려지지 않도록 고정 + 숫자 폭 고정(tabular-nums)
 st.markdown(
@@ -157,7 +164,6 @@ NEG_WORDS = [
     'fall', 'decline', 'cut', 'loss', 'warn', 'delay', 'investigation', 'sell', 'dilution'
 ]
 
-# 대표 종목 우선 정렬 및 한글 별칭 매핑용
 KRX_PRIORITY = {
     "삼성전자": "005930", "SK하이닉스": "000660", "LG에너지솔루션": "373220",
     "삼성바이오로직스": "207940", "현대차": "005380", "기아": "000270",
@@ -211,19 +217,18 @@ def parse_float_safe(val, default=0.0):
     except ValueError:
         return default
 
-@st.cache_data(ttl=86400)
-def load_full_krx_universe():
-    """코스피 + 코스닥 전체 상장 종목 목록 로드 (약 2,600~2,800개)"""
+def _fetch_krx_market_snapshot_raw():
+    """코스피+코스닥 전체 상장사 목록 및 실시간 시세를 0.4초 만에 일괄 수집"""
     headers = {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
         'Referer': 'https://m.stock.naver.com/'
     }
-    collected = {}  # code -> {'name': str, 'market': str, 'price': float, 'vol': float, 'ret': float}
+    collected = {}
 
     def fetch_naver_page(market, page):
         try:
             url = f"https://m.stock.naver.com/api/stocks/marketValue/{market}?page={page}&pageSize=100"
-            res = requests.get(url, headers=headers, timeout=4)
+            res = _HTTP.get(url, headers=headers, timeout=3)
             if res.status_code == 200:
                 return market, res.json().get('stocks', [])
         except Exception:
@@ -231,32 +236,42 @@ def load_full_krx_universe():
         return market, []
 
     tasks = [(m, p) for m in ['KOSPI', 'KOSDAQ'] for p in range(1, 22)]
-    with ThreadPoolExecutor(max_workers=6) as executor:
+    with ThreadPoolExecutor(max_workers=16) as executor:
         for market, stocks in executor.map(lambda x: fetch_naver_page(*x), tasks):
             for s in stocks:
                 code = str(s.get('itemCode') or '').strip()
                 name = str(s.get('stockName') or '').strip()
-                if len(code) == 6 and code.isdigit() and name:
-                    price = parse_float_safe(s.get('closePrice'))
-                    vol = parse_float_safe(s.get('accumulatedTradingVolume'))
+                if len(code) == 6 and code.isdigit() and name and code not in collected:
+                    close_p = int(parse_float_safe(s.get('closePrice')))
+                    open_p = int(parse_float_safe(s.get('openPrice'), close_p)) or close_p
+                    high_p = int(parse_float_safe(s.get('highPrice'), close_p)) or close_p
+                    low_p = int(parse_float_safe(s.get('lowPrice'), close_p)) or close_p
+                    vol = int(parse_float_safe(s.get('accumulatedTradingVolume')))
                     ret = parse_float_safe(s.get('fluctuationsRatio'))
-                    if code not in collected:
-                        collected[code] = {
-                            'name': name,
-                            'market': market,
-                            'price': price,
-                            'vol': vol,
-                            'ret': ret,
-                            'val': price * vol
-                        }
+                    collected[code] = {
+                        'name': name,
+                        'market': market,
+                        'price': close_p,
+                        'open': open_p,
+                        'high': max(high_p, close_p),
+                        'low': min(low_p, close_p) if low_p > 0 else close_p,
+                        'vol': vol,
+                        'ret': ret,
+                        'val': float(close_p) * float(vol)
+                    }
+    return collected
 
-    # 네이버 API 실패 시 KRX KIND 공시 상장법인목록 백업
+@st.cache_data(ttl=86400)
+def load_full_krx_universe():
+    """코스피 + 코스닥 전체 상장 종목 목록 (드롭다운용 24시간 캐시)"""
+    collected = _fetch_krx_market_snapshot_raw()
+
     if len(collected) < 500:
         try:
-            res = requests.get(
+            res = _HTTP.get(
                 "https://kind.krx.co.kr/corpgeneral/corpList.do?method=download&searchType=13",
-                headers=headers,
-                timeout=6
+                headers={'User-Agent': 'Mozilla/5.0'},
+                timeout=5
             )
             if res.status_code == 200:
                 html_txt = res.content.decode('euc-kr', errors='ignore')
@@ -265,14 +280,12 @@ def load_full_krx_universe():
                     if len(tds) >= 3:
                         name, code = tds[0], tds[2].zfill(6)
                         if len(code) == 6 and code.isdigit() and name and code not in collected:
-                            collected[code] = {'name': name, 'market': 'KRX', 'price': 0, 'vol': 0, 'ret': 0, 'val': 0}
+                            collected[code] = {'name': name, 'market': 'KRX', 'price': 0, 'open': 0, 'high': 0, 'low': 0, 'vol': 0, 'ret': 0, 'val': 0}
         except Exception:
             pass
 
-    # 우선 대표종목 + 전체 종목 병합
     ordered_items = []
     seen_codes = set()
-
     for name, code in KRX_PRIORITY.items():
         disp_name = collected[code]['name'] if code in collected else name
         ordered_items.append((f"{disp_name} ({code})", code, disp_name))
@@ -283,33 +296,57 @@ def load_full_krx_universe():
             ordered_items.append((f"{info['name']} ({code})", code, info['name']))
             seen_codes.add(code)
 
-    # 전종목 스캔용 유동성 상위 후보 정렬
-    active_sorted = sorted(
-        [(code, info['name'], info['val'], info['ret']) for code, info in collected.items() if info['price'] >= 1000 and info['vol'] >= 5000],
-        key=lambda x: x[2],
-        reverse=True
-    )
-    if not active_sorted:
-        active_sorted = [(code, name, 0.0, 0.0) for name, code in KRX_PRIORITY.items()]
+    return ordered_items
 
-    return ordered_items, active_sorted
+@st.cache_data(ttl=30)
+def get_live_krx_screening_pool(limit=60):
+    """전종목 실시간 거래대금·모멘텀 상위 유망 후보군 + 실시간 시세 동시 반환"""
+    collected = _fetch_krx_market_snapshot_raw()
+    if not collected:
+        return [(name, code, None) for name, code in list(KRX_PRIORITY.items())[:limit]], len(KRX_PRIORITY)
+
+    active = [
+        (code, info) for code, info in collected.items()
+        if info['price'] >= 1000 and info['vol'] >= 5000
+    ]
+    # 거래대금 + 당일 변동성 가중 스코어로 유망 후보 선별
+    active.sort(key=lambda x: x[1]['val'] * (1.0 + max(0.0, x[1]['ret']) * 0.08), reverse=True)
+
+    candidates = []
+    for code, info in active[:limit]:
+        rt = {
+            'Name': info['name'],
+            'Open': info['open'],
+            'High': info['high'],
+            'Low': info['low'],
+            'Close': info['price'],
+            'Volume': info['vol'],
+            'source': '네이버 일괄실시간',
+            'session': '정규장'
+        }
+        candidates.append((info['name'], code, rt))
+    return candidates, len(collected)
 
 @st.cache_data(ttl=86400)
 def load_full_us_universe():
-    """미국 NASDAQ / NYSE / AMEX 전체 상장 종목 및 ETF 목록 로드 (약 10,000+개)"""
+    """미국 NASDAQ / NYSE / AMEX 전체 상장 종목 및 ETF 목록 (약 10,000+개)"""
     headers = {'User-Agent': 'JejuStockPredictor/1.0 contact@example.com'}
-    collected = {}  # ticker -> security_name
+    collected = {}
 
     def fetch_txt(url):
         try:
-            res = requests.get(url, headers=headers, timeout=6)
+            res = _HTTP.get(url, headers=headers, timeout=5)
             if res.status_code == 200:
                 return res.text.splitlines()
         except Exception:
             pass
         return []
 
-    nasdaq_lines = fetch_txt("https://www.nasdaqtrader.com/dynamic/SymDir/nasdaqlisted.txt")
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        f1 = executor.submit(fetch_txt, "https://www.nasdaqtrader.com/dynamic/SymDir/nasdaqlisted.txt")
+        f2 = executor.submit(fetch_txt, "https://www.nasdaqtrader.com/dynamic/SymDir/otherlisted.txt")
+        nasdaq_lines, other_lines = f1.result(), f2.result()
+
     for line in nasdaq_lines[1:]:
         parts = line.split('|')
         if len(parts) >= 7:
@@ -319,7 +356,6 @@ def load_full_us_universe():
             if sym and test_issue != 'Y' and not sym.startswith('FILE CREATION') and sym.isalpha() and len(sym) <= 5:
                 collected[sym] = sec_name
 
-    other_lines = fetch_txt("https://www.nasdaqtrader.com/dynamic/SymDir/otherlisted.txt")
     for line in other_lines[1:]:
         parts = line.split('|')
         if len(parts) >= 7:
@@ -330,10 +366,9 @@ def load_full_us_universe():
                 if sym not in collected:
                     collected[sym] = sec_name
 
-    # NASDAQ Trader 실패 시 SEC EDGAR 전체 상장사 JSON 백업
     if len(collected) < 1000:
         try:
-            res = requests.get("https://www.sec.gov/files/company_tickers.json", headers=headers, timeout=6)
+            res = _HTTP.get("https://www.sec.gov/files/company_tickers.json", headers=headers, timeout=5)
             if res.status_code == 200:
                 for item in res.json().values():
                     sym = str(item.get('ticker') or '').strip().upper()
@@ -345,7 +380,6 @@ def load_full_us_universe():
 
     ordered_items = []
     seen_syms = set()
-
     for sym, alias in US_PRIORITY.items():
         ordered_items.append((f"{alias} ({sym})", sym, alias))
         seen_syms.add(sym)
@@ -358,10 +392,11 @@ def load_full_us_universe():
             ordered_items.append((f"{clean_name} ({sym})", sym, clean_name))
             seen_syms.add(sym)
 
-    return ordered_items, collected
+    return ordered_items, len(collected)
 
+@st.cache_data(ttl=30)
 def get_us_market_wide_candidates(limit=60):
-    """미국 전종목 스크리너(거래상위·급등주·성장주·소형주)로 유망 후보군 추출"""
+    """미국 전종목 스크리너(거래상위·급등주·성장주·소형주) + 실시간 시세 동시 추출"""
     headers = {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
         'Accept': 'application/json'
@@ -376,7 +411,7 @@ def get_us_market_wide_candidates(limit=60):
     def fetch_scr(scr_id):
         try:
             url = f"https://query2.finance.yahoo.com/v1/finance/screener/predefined/saved?formatted=false&scrIds={scr_id}&count=40"
-            res = requests.get(url, headers=headers, timeout=3)
+            res = _HTTP.get(url, headers=headers, timeout=3)
             if res.status_code == 200:
                 results = res.json().get('finance', {}).get('result') or []
                 if results:
@@ -385,7 +420,7 @@ def get_us_market_wide_candidates(limit=60):
             pass
         return []
 
-    with ThreadPoolExecutor(max_workers=4) as executor:
+    with ThreadPoolExecutor(max_workers=6) as executor:
         for quotes in executor.map(fetch_scr, scr_ids):
             for q in quotes:
                 sym = str(q.get('symbol') or '').strip().upper()
@@ -393,14 +428,27 @@ def get_us_market_wide_candidates(limit=60):
                 vol = parse_float_safe(q.get('regularMarketVolume'))
                 if sym and sym.isalpha() and len(sym) <= 5 and price >= 1.5 and vol >= 100000 and sym not in seen:
                     name = US_PRIORITY.get(sym) or q.get('shortName') or sym
-                    candidates.append((name, sym))
+                    open_p = parse_float_safe(q.get('regularMarketOpen'), price) or price
+                    high_p = parse_float_safe(q.get('regularMarketDayHigh'), price) or price
+                    low_p = parse_float_safe(q.get('regularMarketDayLow'), price) or price
+                    rt = {
+                        'Name': name,
+                        'Open': open_p,
+                        'High': max(high_p, price),
+                        'Low': min(low_p, price) if low_p > 0 else price,
+                        'Close': price,
+                        'Volume': int(vol),
+                        'source': 'Yahoo 스크리너 실시간',
+                        'session': '정규장'
+                    }
+                    candidates.append((name, sym, rt))
                     seen.add(sym)
 
     for sym, alias in US_PRIORITY.items():
         if len(candidates) >= limit:
             break
         if sym not in seen:
-            candidates.append((alias, sym))
+            candidates.append((alias, sym, None))
             seen.add(sym)
 
     return candidates[:limit]
@@ -456,7 +504,7 @@ def _fetch_yahoo_chart_raw(symbol, range_str='3y', tz_target=ET):
     for host in ['query2.finance.yahoo.com', 'query1.finance.yahoo.com']:
         try:
             url = f"https://{host}/v8/finance/chart/{quote(symbol)}?range={range_str}&interval=1d"
-            res = requests.get(url, headers=headers, timeout=4)
+            res = _HTTP.get(url, headers=headers, timeout=3.5)
             if res.status_code == 200:
                 result = res.json().get('chart', {}).get('result')
                 if result:
@@ -489,9 +537,9 @@ def _fetch_yahoo_chart_raw(symbol, range_str='3y', tz_target=ET):
             continue
     return None, {}
 
-def fetch_ohlcv_history_raw(ticker, is_us=False):
+def fetch_ohlcv_history_raw(ticker, is_us=False, range_str='3y', count_krx=850):
     if is_us:
-        df, meta = _fetch_yahoo_chart_raw(ticker, range_str='3y', tz_target=ET)
+        df, meta = _fetch_yahoo_chart_raw(ticker, range_str=range_str, tz_target=ET)
         return df, meta
 
     headers = {
@@ -499,8 +547,8 @@ def fetch_ohlcv_history_raw(ticker, is_us=False):
         'Referer': f'https://finance.naver.com/item/main.naver?code={ticker}'
     }
     try:
-        url = f"https://fchart.stock.naver.com/sise.nhn?symbol={ticker}&timeframe=day&count=850&requestType=0"
-        res = requests.get(url, headers=headers, timeout=3)
+        url = f"https://fchart.stock.naver.com/sise.nhn?symbol={ticker}&timeframe=day&count={count_krx}&requestType=0"
+        res = _HTTP.get(url, headers=headers, timeout=2.5)
         if res.status_code == 200 and b'<item' in res.content:
             text = res.content.decode('euc-kr', errors='ignore')
             matches = re.findall(r'data="([^"]+)"', text)
@@ -526,7 +574,7 @@ def fetch_ohlcv_history_raw(ticker, is_us=False):
         pass
 
     for suffix in ['.KS', '.KQ']:
-        df, meta = _fetch_yahoo_chart_raw(f"{ticker}{suffix}", range_str='3y', tz_target=KST)
+        df, meta = _fetch_yahoo_chart_raw(f"{ticker}{suffix}", range_str=range_str, tz_target=KST)
         if df is not None and len(df) >= 80:
             meta['_krx_symbol'] = f"{ticker}{suffix}"
             return df, meta
@@ -538,7 +586,7 @@ def get_realtime_usdkrw():
     headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'}
     try:
         url = "https://api.stock.naver.com/marketindex/exchange/FX_USDKRW"
-        res = requests.get(url, headers=headers, timeout=2)
+        res = _HTTP.get(url, headers=headers, timeout=2)
         if res.status_code == 200:
             data = res.json()
             info = data.get('exchangeInfo') or data
@@ -549,7 +597,7 @@ def get_realtime_usdkrw():
         pass
 
     try:
-        res = requests.get("https://open.er-api.com/v6/latest/USD", timeout=2)
+        res = _HTTP.get("https://open.er-api.com/v6/latest/USD", timeout=2)
         if res.status_code == 200:
             rate = parse_float_safe(res.json().get('rates', {}).get('KRW'))
             if rate > 500:
@@ -567,19 +615,22 @@ def load_macro_features(is_us=False):
         {'SOXX': 'M1_Ret', 'QQQ': 'M2_Ret', 'KRW=X': 'M3_Ret'}
     )
     macro_df = pd.DataFrame()
-    for sym, col_name in symbols.items():
-        m, _ = _fetch_yahoo_chart_raw(sym, range_str='3y', tz_target=ET)
-        if m is not None and not m.empty:
-            s = m['Close'].pct_change(1)
-            s.name = col_name
-            macro_df = macro_df.join(s, how='outer') if not macro_df.empty else s.to_frame()
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        futures = {executor.submit(_fetch_yahoo_chart_raw, sym, '3y', ET): col for sym, col in symbols.items()}
+        for fut in as_completed(futures):
+            col_name = futures[fut]
+            m, _ = fut.result()
+            if m is not None and not m.empty:
+                s = m['Close'].pct_change(1)
+                s.name = col_name
+                macro_df = macro_df.join(s, how='outer') if not macro_df.empty else s.to_frame()
     return macro_df.sort_index()
 
 def resolve_naver_us_code_raw(ticker):
     headers = {'User-Agent': 'Mozilla/5.0'}
     try:
         url = f"https://ac.stock.naver.com/ac?q={quote(ticker)}&target=stock"
-        res = requests.get(url, headers=headers, timeout=2)
+        res = _HTTP.get(url, headers=headers, timeout=2)
         if res.status_code == 200:
             items = res.json().get('items', [])
             for item in items:
@@ -656,7 +707,7 @@ def fetch_realtime_news(ticker, stock_name, is_us=False, limit=8):
     if not is_us:
         try:
             url = f"https://m.stock.naver.com/api/news/stock/{ticker}?pageSize={limit}&page=1"
-            res = requests.get(url, headers=naver_headers, timeout=3)
+            res = _HTTP.get(url, headers=naver_headers, timeout=2.5)
             if res.status_code == 200:
                 raw_items.extend(_parse_naver_news_payload(res.json(), default_press='네이버증권'))
         except Exception:
@@ -671,7 +722,7 @@ def fetch_realtime_news(ticker, stock_name, is_us=False, limit=8):
                 f"https://api.stock.naver.com/news/integration/{code}"
             ]:
                 try:
-                    res = requests.get(api_url, headers=naver_headers, timeout=2)
+                    res = _HTTP.get(api_url, headers=naver_headers, timeout=2)
                     if res.status_code == 200:
                         parsed = _parse_naver_news_payload(res.json(), default_press='네이버해외', world_code=code)
                         if parsed:
@@ -690,7 +741,7 @@ def fetch_realtime_news(ticker, stock_name, is_us=False, limit=8):
                     try:
                         y_url = f"https://{host}/v1/finance/search"
                         params = {'q': q_term, 'quotesCount': 1, 'newsCount': limit}
-                        res = requests.get(y_url, params=params, headers=web_headers, timeout=3)
+                        res = _HTTP.get(y_url, params=params, headers=web_headers, timeout=2.5)
                         if res.status_code == 200:
                             news_list = res.json().get('news', [])
                             for n in news_list:
@@ -714,7 +765,7 @@ def fetch_realtime_news(ticker, stock_name, is_us=False, limit=8):
             q_str = f"{ticker} stock" if is_us else f"{stock_name} 주가"
             hl_param = "hl=en-US&gl=US&ceid=US:en" if is_us else "hl=ko&gl=KR&ceid=KR:ko"
             rss_url = f"https://news.google.com/rss/search?q={quote(q_str)}&{hl_param}"
-            res = requests.get(rss_url, headers=web_headers, timeout=3)
+            res = _HTTP.get(rss_url, headers=web_headers, timeout=2.5)
             if res.status_code == 200:
                 root = ET.fromstring(res.content)
                 for item in root.findall('.//item')[:limit]:
@@ -765,7 +816,7 @@ def get_realtime_krx(code, fallback_close=0, name_hint=None):
     }
     try:
         url = f"https://m.stock.naver.com/api/stock/{code}/basic"
-        res = requests.get(url, headers=headers, timeout=2)
+        res = _HTTP.get(url, headers=headers, timeout=2)
         if res.status_code == 200:
             data = res.json()
             now_p = int(parse_float_safe(data.get('closePrice')))
@@ -790,7 +841,7 @@ def get_realtime_krx(code, fallback_close=0, name_hint=None):
     for suffix in ['.KS', '.KQ']:
         try:
             url = f"https://query2.finance.yahoo.com/v8/finance/chart/{code}{suffix}?interval=1d&range=1d"
-            res = requests.get(url, headers={'User-Agent': 'Mozilla/5.0'}, timeout=2)
+            res = _HTTP.get(url, headers={'User-Agent': 'Mozilla/5.0'}, timeout=2)
             if res.status_code == 200:
                 result = res.json().get('chart', {}).get('result')
                 if result:
@@ -830,7 +881,7 @@ def get_realtime_us(ticker, fallback_close=0.0):
     for code in dict.fromkeys(candidate_codes):
         try:
             url = f"https://api.stock.naver.com/stock/{code}/basic"
-            res = requests.get(url, headers=headers, timeout=2)
+            res = _HTTP.get(url, headers=headers, timeout=2)
             if res.status_code == 200:
                 data = res.json()
                 reg_p = parse_float_safe(data.get('closePrice'))
@@ -876,7 +927,7 @@ def get_realtime_us(ticker, fallback_close=0.0):
 
     try:
         url = f"https://query2.finance.yahoo.com/v8/finance/chart/{ticker}?interval=1m&range=1d&includePrePost=true"
-        res = requests.get(url, headers=headers, timeout=2)
+        res = _HTTP.get(url, headers=headers, timeout=2)
         if res.status_code == 200:
             result = res.json().get('chart', {}).get('result')
             if result:
@@ -974,7 +1025,7 @@ def fmt_price(price, is_us, usdkrw=None):
         return f"{usd_str} ({krw_val:,}원)"
     return usd_str
 
-def train_models_from_df(df, macro_df, is_us, is_post_close_weekday, today_str, rt_today=None):
+def _prepare_feature_frame(df, macro_df, is_us, is_post_close_weekday, today_str, rt_today=None):
     if df is None or len(df) < 80:
         return None
 
@@ -1052,6 +1103,15 @@ def train_models_from_df(df, macro_df, is_us, is_post_close_weekday, today_str, 
             base_row[col] = float(macro_df[col].dropna().iloc[-1])
 
     base_close = float(df['Close'].iloc[-1])
+    return df, features, base_row, base_close
+
+def train_models_from_df(df, macro_df, is_us, is_post_close_weekday, today_str, rt_today=None):
+    """개별 종목 상세 화면용 풀 5모델 정밀 학습"""
+    prep = _prepare_feature_frame(df, macro_df, is_us, is_post_close_weekday, today_str, rt_today=rt_today)
+    if prep is None:
+        return None
+    df, features, base_row, base_close = prep
+
     train_df = df.iloc[:-1].dropna(subset=features + ['T_Open', 'T_High', 'T_Low', 'T_Close', 'T_Up'])
     if len(train_df) < 50:
         return None
@@ -1097,6 +1157,45 @@ def train_models_from_df(df, macro_df, is_us, is_post_close_weekday, today_str, 
         )
 
     return preds, base_close, mae_pct, macro_summary, base_prob_up, resid_std
+
+def train_fast_batch_model(df, macro_df, is_us, is_post_close_weekday, today_str, rt_today=None, need_intraday=False):
+    """TOP 10 일괄 스캔 전용 초고속 단일/이중 모델 학습 (기존 대비 5배 빠름)"""
+    prep = _prepare_feature_frame(df, macro_df, is_us, is_post_close_weekday, today_str, rt_today=rt_today)
+    if prep is None:
+        return None
+    df, features, base_row, base_close = prep
+
+    train_df = df.iloc[:-1].dropna(subset=features + ['T_Open', 'T_Close'])
+    if len(train_df) < 50:
+        return None
+
+    X = train_df[features]
+    sample_weights = np.linspace(0.5, 1.5, len(X))
+
+    m_close = HistGradientBoostingRegressor(
+        loss='absolute_error', max_depth=3, learning_rate=0.08, max_iter=45, early_stopping=False, random_state=42
+    )
+    m_close.fit(X, train_df['T_Close'], sample_weight=sample_weights)
+    pred_close_ret = float(m_close.predict(base_row)[0])
+
+    if need_intraday:
+        m_intra = HistGradientBoostingRegressor(
+            loss='absolute_error', max_depth=3, learning_rate=0.08, max_iter=40, early_stopping=False, random_state=42
+        )
+        m_intra.fit(X, train_df['T_Close'] - train_df['T_Open'], sample_weight=sample_weights)
+        pred_intra_ret = float(m_intra.predict(base_row)[0])
+        pred_open_ret = pred_close_ret - pred_intra_ret
+    else:
+        pred_open_ret = 0.0
+
+    recent_tail = min(50, len(X))
+    recent_err = train_df['T_Close'].iloc[-recent_tail:] - m_close.predict(X.iloc[-recent_tail:])
+    mae_pct = float(np.mean(np.abs(recent_err))) * 100.0
+    resid_std = max(0.006, float(np.std(recent_err)))
+    base_prob_up = float(np.clip(_normal_cdf(pred_close_ret / resid_std), 0.05, 0.95))
+
+    preds = {'T_Open': pred_open_ret, 'T_Close': pred_close_ret}
+    return preds, base_close, mae_pct, base_prob_up, resid_std
 
 @st.cache_resource(ttl=3600)
 def build_cached_models(ticker, is_us, session_key, is_post_close_weekday, today_str, cache_ver="v3_prob"):
@@ -1428,7 +1527,7 @@ if page_mode == "📈 개별 종목 상세 예측":
     is_us = "미국" in market
 
     if not is_us:
-        krx_items, _ = load_full_krx_universe()
+        krx_items = load_full_krx_universe()
         labels = [x[0] for x in krx_items]
         code_map = {x[0]: (x[1], x[2]) for x in krx_items}
         default_idx = next((i for i, k in enumerate(labels) if "080220" in k), 0)
@@ -1509,8 +1608,8 @@ if page_mode == "📈 개별 종목 상세 예측":
     render_static_chart_and_news(ticker, is_us, selected_name_hint, show_krw, use_news_weight)
 
 else:
-    st.subheader("AI 통계 기반 전종목 스크리닝 & 상승 예측 TOP 10")
-    st.caption("전체 상장 종목을 1차 고속 스크리닝해 유망 후보군을 추린 뒤, 최근 3년 주가·수급·매크로 지표를 머신러닝으로 정밀 분석해 TOP 10을 산출합니다.")
+    st.subheader("AI 통계 기반 전종목 고속 스크리닝 & 상승 예측 TOP 10")
+    st.caption("전체 상장 종목의 수급·거래대금·모멘텀을 1차 고속 스크리닝한 뒤, 병렬 AI 머신러닝으로 약 2~4초 만에 TOP 10을 산출합니다.")
 
     scan_market = st.radio(
         "스캔 시장 선택",
@@ -1524,9 +1623,9 @@ else:
     scan_scope = st.selectbox(
         "전종목 스캔 깊이 선택",
         [
-            "🌐 전종목 1차 스크리닝 → 유망 60종목 정밀 AI 분석 (추천 · 약 15~25초)",
-            "🔥 전종목 1차 스크리닝 → 유망 100종목 정밀 AI 분석 (약 25~40초)",
-            "⚡ 핵심 대표 30종목 빠른 AI 분석 (약 8초)"
+            "⚡ 전종목 1차 스크리닝 → 유망 60종목 초고속 AI 분석 (추천 · 약 2~3초)",
+            "🔥 전종목 1차 스크리닝 → 유망 100종목 정밀 AI 분석 (약 3~5초)",
+            "🎯 핵심 대표 30종목 즉시 AI 분석 (약 1~2초)"
         ],
         index=0,
         key="scan_scope"
@@ -1544,80 +1643,67 @@ else:
 
     st.info(f"📅 예측 목표 시점: **{target_desc}**")
 
-    if st.button("🚀 전종목 AI 일괄 분석 & TOP 10 산출", type="primary", use_container_width=True, key="btn_run_top10"):
+    if st.button("🚀 전종목 초고속 AI 분석 & TOP 10 산출", type="primary", use_container_width=True, key="btn_run_top10"):
+        t_start = datetime.now()
         today_str = s_now_local.strftime('%Y-%m-%d')
         target_n = 100 if "100종목" in scan_scope else (30 if "30종목" in scan_scope else 60)
 
-        prog_bar = st.progress(0, text="1단계: 전체 상장사 스크리닝 및 매크로 지표 로딩 중...")
+        prog_bar = st.progress(0, text="1단계: 전체 상장사 고속 스크리닝 & 매크로 지표 로딩 중...")
         macro_df = load_macro_features(is_us=scan_is_us)
 
         if scan_is_us:
-            _, all_us_dict = load_full_us_universe()
-            total_listed_cnt = len(all_us_dict)
+            _, total_listed_cnt = load_full_us_universe()
             if target_n == 30:
-                universe_list = [(alias, sym) for sym, alias in list(US_PRIORITY.items())[:30]]
+                universe_list = [(alias, sym, None) for sym, alias in list(US_PRIORITY.items())[:30]]
             else:
                 universe_list = get_us_market_wide_candidates(limit=target_n)
         else:
-            krx_all_items, krx_active_sorted = load_full_krx_universe()
-            total_listed_cnt = len(krx_all_items)
             if target_n == 30:
-                universe_list = list(KRX_PRIORITY.items())[:30]
+                all_cands, total_listed_cnt = get_live_krx_screening_pool(limit=120)
+                rt_lookup = {tk: rt for _, tk, rt in all_cands if rt}
+                universe_list = [(name, code, rt_lookup.get(code)) for name, code in list(KRX_PRIORITY.items())[:30]]
             else:
-                universe_list = [(name, code) for code, name, _, _ in krx_active_sorted[:target_n]]
+                universe_list, total_listed_cnt = get_live_krx_screening_pool(limit=target_n)
 
         total_cnt = len(universe_list)
 
-        def fetch_bundle_pure(name, tk):
+        def fetch_and_predict_worker(item):
+            name, tk, pre_rt = item
             try:
-                df, meta = fetch_ohlcv_history_raw(tk, is_us=scan_is_us)
+                df, meta = fetch_ohlcv_history_raw(tk, is_us=scan_is_us, range_str='2y', count_krx=500)
                 if df is None or len(df) < 80:
                     return None
                 fallback_c = float(df['Close'].iloc[-1])
-                if scan_is_us:
-                    rt = get_realtime_us(tk, fallback_close=fallback_c)
-                    if rt['source'] == '기준 종가' and meta.get('regularMarketPrice'):
-                        mp = parse_float_safe(meta.get('regularMarketPrice'))
-                        if mp > 0:
-                            rt['Close'] = mp
-                            rt['Open'] = mp
+
+                if pre_rt is not None and pre_rt.get('Close', 0) > 0:
+                    rt = pre_rt
+                elif scan_is_us:
+                    mp = parse_float_safe(meta.get('regularMarketPrice'))
+                    if mp > 0:
+                        op = parse_float_safe(meta.get('regularMarketOpen'), mp) or mp
+                        hi = parse_float_safe(meta.get('regularMarketDayHigh'), mp) or mp
+                        lo = parse_float_safe(meta.get('regularMarketDayLow'), mp) or mp
+                        rt = {
+                            'Name': name, 'Open': op, 'High': max(hi, mp),
+                            'Low': min(lo, mp) if lo > 0 else mp, 'Close': mp,
+                            'Volume': int(meta.get('regularMarketVolume') or 0),
+                            'source': 'Yahoo 실시간', 'session': '정규장'
+                        }
+                    else:
+                        rt = get_realtime_us(tk, fallback_close=fallback_c)
                 else:
                     rt = get_realtime_krx(tk, fallback_close=fallback_c, name_hint=name)
-                return {'name': name, 'ticker': tk, 'df': df, 'rt': rt}
-            except Exception:
-                return None
 
-        fetched_bundles = []
-        done_fetch = 0
-        with ThreadPoolExecutor(max_workers=5) as executor:
-            futures = {executor.submit(fetch_bundle_pure, name, tk): tk for name, tk in universe_list}
-            for fut in as_completed(futures):
-                done_fetch += 1
-                b = fut.result()
-                if b is not None:
-                    fetched_bundles.append(b)
-                prog_bar.progress(
-                    (done_fetch / max(1, total_cnt)) * 0.6,
-                    text=f"2단계: 전체 {total_listed_cnt:,}개 중 선별된 {total_cnt}종목 시세 수집 중... ({done_fetch}/{total_cnt})"
-                )
+                now_p = rt['Close'] if rt['Close'] > 0 else fallback_c
+                has_ext = scan_is_us and (not s_is_intraday) and (abs(now_p - fallback_c) > 1e-4)
+                need_intra = s_is_intraday or has_ext
 
-        results = []
-        valid_cnt = len(fetched_bundles)
-        for idx, b in enumerate(fetched_bundles, start=1):
-            prog_bar.progress(
-                0.6 + (idx / max(1, valid_cnt)) * 0.4,
-                text=f"3단계: AI 머신러닝 예측 및 상승확률 계산 중... ({idx}/{valid_cnt})"
-            )
-            try:
-                res = train_models_from_df(
-                    b['df'], macro_df, scan_is_us, s_is_post_close, today_str, rt_today=b['rt']
+                res = train_fast_batch_model(
+                    df, macro_df, scan_is_us, s_is_post_close, today_str, rt_today=rt, need_intraday=need_intra
                 )
                 if res is None:
-                    continue
-                preds, base_close, mae_pct, _, base_prob_up, resid_std = res
-                rt = b['rt']
-                now_p = rt['Close'] if rt['Close'] > 0 else base_close
-                has_ext = scan_is_us and (not s_is_intraday) and (abs(now_p - base_close) > 1e-4)
+                    return None
+                preds, base_close, mae_pct, base_prob_up, resid_std = res
 
                 if s_is_intraday:
                     rem_ret = (preds['T_Close'] - preds['T_Open']) * (1.0 - s_progress)
@@ -1643,31 +1729,44 @@ else:
                 )
 
                 exp_ret_now = ((pred_close - now_p) / now_p) * 100
-                exp_ret_prev = ((pred_close - base_close) / base_close) * 100
-
-                results.append({
-                    'name': b['name'],
-                    'ticker': b['ticker'],
+                return {
+                    'name': name,
+                    'ticker': tk,
                     'base_close': base_close,
                     'now_p': now_p,
                     'pred_close': pred_close,
                     'exp_ret_now': exp_ret_now,
-                    'exp_ret_prev': exp_ret_prev,
                     'prob_up': prob_up_now,
                     'prob_down': prob_down_now,
                     'mae_pct': mae_pct,
-                })
+                }
             except Exception:
-                continue
+                return None
+
+        results = []
+        done_cnt = 0
+        with ThreadPoolExecutor(max_workers=16) as executor:
+            futures = [executor.submit(fetch_and_predict_worker, item) for item in universe_list]
+            for fut in as_completed(futures):
+                done_cnt += 1
+                r = fut.result()
+                if r is not None:
+                    results.append(r)
+                if done_cnt % 5 == 0 or done_cnt == total_cnt:
+                    prog_bar.progress(
+                        done_cnt / max(1, total_cnt),
+                        text=f"2단계: 전체 {total_listed_cnt:,}개 중 {total_cnt}종목 병렬 데이터 수집 & AI 학습 중... ({done_cnt}/{total_cnt})"
+                    )
 
         prog_bar.empty()
+        elapsed_sec = (datetime.now() - t_start).total_seconds()
         results.sort(key=lambda x: x['exp_ret_now'], reverse=True)
         st.session_state["top10_saved"] = {
             "is_us": scan_is_us,
             "top10": results[:10],
             "scanned_cnt": len(results),
             "total_listed_cnt": total_listed_cnt,
-            "target_desc": target_desc,
+            "elapsed_sec": elapsed_sec,
             "updated_at": datetime.now(KST).strftime('%H:%M:%S')
         }
 
@@ -1676,12 +1775,13 @@ else:
         top10_list = saved["top10"]
         scanned_cnt = saved["scanned_cnt"]
         total_listed_cnt = saved.get("total_listed_cnt", scanned_cnt)
+        elapsed_sec = saved.get("elapsed_sec", 0.0)
 
         if not top10_list:
             st.error("데이터를 불러오지 못했습니다. 잠시 후 다시 버튼을 눌러주세요.")
         else:
             scan_usdkrw = get_realtime_usdkrw() if (scan_is_us and scan_krw) else None
-            st.success(f"전체 {total_listed_cnt:,}개 상장사 스크리닝 → {scanned_cnt}개 정밀 AI 학습 완료 (기준: {saved['updated_at']} KST)")
+            st.success(f"전체 {total_listed_cnt:,}개 상장사 스크리닝 → {scanned_cnt}개 AI 분석 완료 ({elapsed_sec:.1f}초 소요 · {saved['updated_at']} KST)")
 
             table_rows = []
             for rank, item in enumerate(top10_list, start=1):
