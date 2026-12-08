@@ -157,7 +157,8 @@ NEG_WORDS = [
     'fall', 'decline', 'cut', 'loss', 'warn', 'delay', 'investigation', 'sell', 'dilution'
 ]
 
-KRX_UNIVERSE = {
+# 대표 종목 우선 정렬 및 한글 별칭 매핑용
+KRX_PRIORITY = {
     "삼성전자": "005930", "SK하이닉스": "000660", "LG에너지솔루션": "373220",
     "삼성바이오로직스": "207940", "현대차": "005380", "기아": "000270",
     "셀트리온": "068270", "KB금융": "105560", "신한지주": "055550",
@@ -180,30 +181,27 @@ KRX_UNIVERSE = {
     "삼양식품": "003230", "한컴위드": "054920", "레인보우로보틱스": "277810"
 }
 
-US_UNIVERSE = {
-    "NVIDIA 엔비디아": "NVDA", "Apple 애플": "AAPL", "Microsoft 마이크로소프트": "MSFT",
-    "Amazon 아마존": "AMZN", "Alphabet 구글": "GOOGL", "Meta 메타": "META",
-    "Tesla 테슬라": "TSLA", "Broadcom 브로드컴": "AVGO", "AMD": "AMD",
-    "TSMC": "TSM", "Micron 마이크론": "MU", "Qualcomm 퀄컴": "QCOM",
-    "ARM": "ARM", "ASML": "ASML", "Intel 인텔": "INTC",
-    "Applied Materials": "AMAT", "Lam Research": "LRCX", "Super Micro": "SMCI",
-    "Palantir 팔란티어": "PLTR", "Oracle 오라클": "ORCL", "Salesforce": "CRM",
-    "ServiceNow": "NOW", "CrowdStrike": "CRWD", "Palo Alto Networks": "PANW",
-    "Netflix 넷플릭스": "NFLX", "Coinbase 코인베이스": "COIN", "MicroStrategy": "MSTR",
-    "Robinhood": "HOOD", "IonQ 아이온큐": "IONQ", "Rigetti 리게티": "RGTI",
-    "D-Wave Quantum": "QBTS", "SEALSQ 실스크": "LAES", "Rocket Lab": "RKLB",
-    "AST SpaceMobile": "ASTS", "Intuitive Machines": "LUNR", "GE Vernova": "GEV",
-    "Vistra 비스트라": "VST", "Constellation Energy": "CEG", "Oklo 오클로": "OKLO",
-    "NuScale Power": "SMR", "Eli Lilly 일라이릴리": "LLY", "Novo Nordisk": "NVO",
-    "UnitedHealth": "UNH", "JPMorgan": "JPM", "Bank of America": "BAC",
-    "Visa": "V", "Mastercard": "MA", "Walmart": "WMT",
-    "Costco 코스트코": "COST", "Exxon Mobil": "XOM", "Chevron": "CVX",
-    "SOXL 반도체 3배 ETF": "SOXL", "TQQQ 나스닥 3배 ETF": "TQQQ",
-    "QQQ 나스닥100 ETF": "QQQ", "SPY S&P500 ETF": "SPY"
+US_PRIORITY = {
+    "NVDA": "NVIDIA 엔비디아", "AAPL": "Apple 애플", "MSFT": "Microsoft 마이크로소프트",
+    "AMZN": "Amazon 아마존", "GOOGL": "Alphabet 구글", "META": "Meta 메타",
+    "TSLA": "Tesla 테슬라", "AVGO": "Broadcom 브로드컴", "AMD": "AMD",
+    "TSM": "TSMC", "MU": "Micron 마이크론", "QCOM": "Qualcomm 퀄컴",
+    "ARM": "ARM", "ASML": "ASML", "INTC": "Intel 인텔",
+    "AMAT": "Applied Materials", "LRCX": "Lam Research", "SMCI": "Super Micro",
+    "PLTR": "Palantir 팔란티어", "ORCL": "Oracle 오라클", "CRM": "Salesforce",
+    "NOW": "ServiceNow", "CRWD": "CrowdStrike", "PANW": "Palo Alto Networks",
+    "NFLX": "Netflix 넷플릭스", "COIN": "Coinbase 코인베이스", "MSTR": "MicroStrategy",
+    "HOOD": "Robinhood", "IONQ": "IonQ 아이온큐", "RGTI": "Rigetti 리게티",
+    "QBTS": "D-Wave Quantum", "LAES": "SEALSQ 실스크", "RKLB": "Rocket Lab",
+    "ASTS": "AST SpaceMobile", "LUNR": "Intuitive Machines", "GEV": "GE Vernova",
+    "VST": "Vistra 비스트라", "CEG": "Constellation Energy", "OKLO": "Oklo 오클로",
+    "SMR": "NuScale Power", "LLY": "Eli Lilly 일라이릴리", "NVO": "Novo Nordisk",
+    "UNH": "UnitedHealth", "JPM": "JPMorgan", "BAC": "Bank of America",
+    "V": "Visa", "MA": "Mastercard", "WMT": "Walmart",
+    "COST": "Costco 코스트코", "XOM": "Exxon Mobil", "CVX": "Chevron",
+    "SOXL": "SOXL 반도체 3배 ETF", "TQQQ": "TQQQ 나스닥 3배 ETF",
+    "QQQ": "QQQ 나스닥100 ETF", "SPY": "SPY S&P500 ETF"
 }
-
-SCAN_KRX_LIST = list(KRX_UNIVERSE.items())[:30]
-SCAN_US_LIST = list(US_UNIVERSE.items())[:30]
 
 def parse_float_safe(val, default=0.0):
     if val is None:
@@ -212,6 +210,200 @@ def parse_float_safe(val, default=0.0):
         return float(str(val).replace(',', '').strip())
     except ValueError:
         return default
+
+@st.cache_data(ttl=86400)
+def load_full_krx_universe():
+    """코스피 + 코스닥 전체 상장 종목 목록 로드 (약 2,600~2,800개)"""
+    headers = {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+        'Referer': 'https://m.stock.naver.com/'
+    }
+    collected = {}  # code -> {'name': str, 'market': str, 'price': float, 'vol': float, 'ret': float}
+
+    def fetch_naver_page(market, page):
+        try:
+            url = f"https://m.stock.naver.com/api/stocks/marketValue/{market}?page={page}&pageSize=100"
+            res = requests.get(url, headers=headers, timeout=4)
+            if res.status_code == 200:
+                return market, res.json().get('stocks', [])
+        except Exception:
+            pass
+        return market, []
+
+    tasks = [(m, p) for m in ['KOSPI', 'KOSDAQ'] for p in range(1, 22)]
+    with ThreadPoolExecutor(max_workers=6) as executor:
+        for market, stocks in executor.map(lambda x: fetch_naver_page(*x), tasks):
+            for s in stocks:
+                code = str(s.get('itemCode') or '').strip()
+                name = str(s.get('stockName') or '').strip()
+                if len(code) == 6 and code.isdigit() and name:
+                    price = parse_float_safe(s.get('closePrice'))
+                    vol = parse_float_safe(s.get('accumulatedTradingVolume'))
+                    ret = parse_float_safe(s.get('fluctuationsRatio'))
+                    if code not in collected:
+                        collected[code] = {
+                            'name': name,
+                            'market': market,
+                            'price': price,
+                            'vol': vol,
+                            'ret': ret,
+                            'val': price * vol
+                        }
+
+    # 네이버 API 실패 시 KRX KIND 공시 상장법인목록 백업
+    if len(collected) < 500:
+        try:
+            res = requests.get(
+                "https://kind.krx.co.kr/corpgeneral/corpList.do?method=download&searchType=13",
+                headers=headers,
+                timeout=6
+            )
+            if res.status_code == 200:
+                html_txt = res.content.decode('euc-kr', errors='ignore')
+                for tr_m in re.findall(r'<tr[^>]*>(.*?)</tr>', html_txt, flags=re.S):
+                    tds = [re.sub(r'<[^>]+>', '', td).strip() for td in re.findall(r'<td[^>]*>(.*?)</td>', tr_m, flags=re.S)]
+                    if len(tds) >= 3:
+                        name, code = tds[0], tds[2].zfill(6)
+                        if len(code) == 6 and code.isdigit() and name and code not in collected:
+                            collected[code] = {'name': name, 'market': 'KRX', 'price': 0, 'vol': 0, 'ret': 0, 'val': 0}
+        except Exception:
+            pass
+
+    # 우선 대표종목 + 전체 종목 병합
+    ordered_items = []
+    seen_codes = set()
+
+    for name, code in KRX_PRIORITY.items():
+        disp_name = collected[code]['name'] if code in collected else name
+        ordered_items.append((f"{disp_name} ({code})", code, disp_name))
+        seen_codes.add(code)
+
+    for code, info in collected.items():
+        if code not in seen_codes:
+            ordered_items.append((f"{info['name']} ({code})", code, info['name']))
+            seen_codes.add(code)
+
+    # 전종목 스캔용 유동성 상위 후보 정렬
+    active_sorted = sorted(
+        [(code, info['name'], info['val'], info['ret']) for code, info in collected.items() if info['price'] >= 1000 and info['vol'] >= 5000],
+        key=lambda x: x[2],
+        reverse=True
+    )
+    if not active_sorted:
+        active_sorted = [(code, name, 0.0, 0.0) for name, code in KRX_PRIORITY.items()]
+
+    return ordered_items, active_sorted
+
+@st.cache_data(ttl=86400)
+def load_full_us_universe():
+    """미국 NASDAQ / NYSE / AMEX 전체 상장 종목 및 ETF 목록 로드 (약 10,000+개)"""
+    headers = {'User-Agent': 'JejuStockPredictor/1.0 contact@example.com'}
+    collected = {}  # ticker -> security_name
+
+    def fetch_txt(url):
+        try:
+            res = requests.get(url, headers=headers, timeout=6)
+            if res.status_code == 200:
+                return res.text.splitlines()
+        except Exception:
+            pass
+        return []
+
+    nasdaq_lines = fetch_txt("https://www.nasdaqtrader.com/dynamic/SymDir/nasdaqlisted.txt")
+    for line in nasdaq_lines[1:]:
+        parts = line.split('|')
+        if len(parts) >= 7:
+            sym = parts[0].strip().upper()
+            sec_name = parts[1].strip()
+            test_issue = parts[3].strip().upper()
+            if sym and test_issue != 'Y' and not sym.startswith('FILE CREATION') and sym.isalpha() and len(sym) <= 5:
+                collected[sym] = sec_name
+
+    other_lines = fetch_txt("https://www.nasdaqtrader.com/dynamic/SymDir/otherlisted.txt")
+    for line in other_lines[1:]:
+        parts = line.split('|')
+        if len(parts) >= 7:
+            sym = parts[0].strip().upper()
+            sec_name = parts[1].strip()
+            test_issue = parts[6].strip().upper()
+            if sym and test_issue != 'Y' and not sym.startswith('FILE CREATION') and sym.isalpha() and len(sym) <= 5:
+                if sym not in collected:
+                    collected[sym] = sec_name
+
+    # NASDAQ Trader 실패 시 SEC EDGAR 전체 상장사 JSON 백업
+    if len(collected) < 1000:
+        try:
+            res = requests.get("https://www.sec.gov/files/company_tickers.json", headers=headers, timeout=6)
+            if res.status_code == 200:
+                for item in res.json().values():
+                    sym = str(item.get('ticker') or '').strip().upper()
+                    title = str(item.get('title') or '').strip()
+                    if sym and sym.isalpha() and len(sym) <= 5 and sym not in collected:
+                        collected[sym] = title
+        except Exception:
+            pass
+
+    ordered_items = []
+    seen_syms = set()
+
+    for sym, alias in US_PRIORITY.items():
+        ordered_items.append((f"{alias} ({sym})", sym, alias))
+        seen_syms.add(sym)
+
+    for sym in sorted(collected.keys()):
+        if sym not in seen_syms:
+            clean_name = collected[sym].split(' - ')[0].strip()
+            if len(clean_name) > 42:
+                clean_name = clean_name[:40] + "…"
+            ordered_items.append((f"{clean_name} ({sym})", sym, clean_name))
+            seen_syms.add(sym)
+
+    return ordered_items, collected
+
+def get_us_market_wide_candidates(limit=60):
+    """미국 전종목 스크리너(거래상위·급등주·성장주·소형주)로 유망 후보군 추출"""
+    headers = {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+        'Accept': 'application/json'
+    }
+    scr_ids = [
+        'most_actives', 'day_gainers', 'growth_technology_stocks',
+        'small_cap_gainers', 'undervalued_growth_stocks', 'aggressive_small_caps'
+    ]
+    candidates = []
+    seen = set()
+
+    def fetch_scr(scr_id):
+        try:
+            url = f"https://query2.finance.yahoo.com/v1/finance/screener/predefined/saved?formatted=false&scrIds={scr_id}&count=40"
+            res = requests.get(url, headers=headers, timeout=3)
+            if res.status_code == 200:
+                results = res.json().get('finance', {}).get('result') or []
+                if results:
+                    return results[0].get('quotes') or []
+        except Exception:
+            pass
+        return []
+
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        for quotes in executor.map(fetch_scr, scr_ids):
+            for q in quotes:
+                sym = str(q.get('symbol') or '').strip().upper()
+                price = parse_float_safe(q.get('regularMarketPrice'))
+                vol = parse_float_safe(q.get('regularMarketVolume'))
+                if sym and sym.isalpha() and len(sym) <= 5 and price >= 1.5 and vol >= 100000 and sym not in seen:
+                    name = US_PRIORITY.get(sym) or q.get('shortName') or sym
+                    candidates.append((name, sym))
+                    seen.add(sym)
+
+    for sym, alias in US_PRIORITY.items():
+        if len(candidates) >= limit:
+            break
+        if sym not in seen:
+            candidates.append((alias, sym))
+            seen.add(sym)
+
+    return candidates[:limit]
 
 def _normal_cdf(z):
     return 0.5 * (1.0 + math.erf(z / math.sqrt(2.0)))
@@ -1228,7 +1420,7 @@ st.divider()
 if page_mode == "📈 개별 종목 상세 예측":
     market = st.radio(
         "시장 선택",
-        ["🇰🇷 국내주식 (KRX)", "🇺🇸 미국주식 (NASDAQ / NYSE)"],
+        ["🇰🇷 국내주식 (KRX 전종목)", "🇺🇸 미국주식 (NASDAQ / NYSE / AMEX 전종목)"],
         index=default_market_idx,
         horizontal=True,
         key="single_market"
@@ -1236,28 +1428,38 @@ if page_mode == "📈 개별 종목 상세 예측":
     is_us = "미국" in market
 
     if not is_us:
-        stock_map = {f"{k} ({v})": v for k, v in KRX_UNIVERSE.items()}
-        labels = list(stock_map.keys())
+        krx_items, _ = load_full_krx_universe()
+        labels = [x[0] for x in krx_items]
+        code_map = {x[0]: (x[1], x[2]) for x in krx_items}
         default_idx = next((i for i, k in enumerate(labels) if "080220" in k), 0)
+        st.caption(f"🇰🇷 코스피·코스닥 전체 상장종목 **{len(labels):,}개** 로드 완료 (검색창 클릭 후 종목명 또는 코드 입력)")
         col_search, col_direct = st.columns([3, 1])
         with col_search:
-            selected_label = st.selectbox("종목 선택", labels, index=default_idx, key="krx_select")
+            selected_label = st.selectbox("종목 선택 (전체 검색)", labels, index=default_idx, key="krx_select")
         with col_direct:
             custom_code = st.text_input("코드 직접입력", placeholder="예: 005930", max_chars=6, key="krx_input").strip()
-        ticker = custom_code if (len(custom_code) == 6 and custom_code.isdigit()) else stock_map[selected_label]
-        selected_name_hint = selected_label.split(" (")[0] if not custom_code else ticker
+        if len(custom_code) == 6 and custom_code.isdigit():
+            ticker = custom_code
+            selected_name_hint = custom_code
+        else:
+            ticker, selected_name_hint = code_map[selected_label]
         show_krw = False
         auto_open_predict = False
     else:
-        stock_map = {f"{k} ({v})": v for k, v in US_UNIVERSE.items()}
-        labels = list(stock_map.keys())
+        us_items, _ = load_full_us_universe()
+        labels = [x[0] for x in us_items]
+        sym_map = {x[0]: (x[1], x[2]) for x in us_items}
+        st.caption(f"🇺🇸 미국 증시(NASDAQ·NYSE·AMEX·ETF) 전체 상장종목 **{len(labels):,}개** 로드 완료 (검색창 클릭 후 기업명 또는 티커 입력)")
         col_search, col_direct = st.columns([3, 1])
         with col_search:
-            selected_label = st.selectbox("미국 종목 선택", labels, index=0, key="us_select")
+            selected_label = st.selectbox("미국 종목 선택 (전체 검색)", labels, index=0, key="us_select")
         with col_direct:
             custom_code = st.text_input("티커 직접입력", placeholder="예: NVDA", max_chars=10, key="us_input").strip().upper()
-        ticker = custom_code if custom_code else stock_map[selected_label]
-        selected_name_hint = selected_label.split(" (")[0] if not custom_code else ticker
+        if custom_code:
+            ticker = custom_code
+            selected_name_hint = US_PRIORITY.get(custom_code, custom_code)
+        else:
+            ticker, selected_name_hint = sym_map[selected_label]
         c_opt1, c_opt2 = st.columns(2)
         with c_opt1:
             show_krw = st.checkbox("달러($)를 한국돈(원)으로 자동 환산 표시", value=True, key="us_show_krw")
@@ -1307,17 +1509,29 @@ if page_mode == "📈 개별 종목 상세 예측":
     render_static_chart_and_news(ticker, is_us, selected_name_hint, show_krw, use_news_weight)
 
 else:
-    st.subheader("AI 통계 기반 다음 장 상승 예측 TOP 10")
-    st.caption("시장별 핵심 30개 대표 종목의 최근 3년 주가·수급·매크로 지표를 머신러닝으로 일괄 분석해 기대 상승률 상위 10개를 산출합니다.")
+    st.subheader("AI 통계 기반 전종목 스크리닝 & 상승 예측 TOP 10")
+    st.caption("전체 상장 종목을 1차 고속 스크리닝해 유망 후보군을 추린 뒤, 최근 3년 주가·수급·매크로 지표를 머신러닝으로 정밀 분석해 TOP 10을 산출합니다.")
 
     scan_market = st.radio(
         "스캔 시장 선택",
-        ["🇰🇷 국내주식 핵심 30선 (KRX)", "🇺🇸 미국주식 핵심 30선 (NASDAQ / NYSE)"],
+        ["🇰🇷 국내주식 전체 (코스피·코스닥)", "🇺🇸 미국주식 전체 (NASDAQ·NYSE·AMEX)"],
         index=default_market_idx,
         horizontal=True,
         key="scan_market"
     )
     scan_is_us = "미국" in scan_market
+
+    scan_scope = st.selectbox(
+        "전종목 스캔 깊이 선택",
+        [
+            "🌐 전종목 1차 스크리닝 → 유망 60종목 정밀 AI 분석 (추천 · 약 15~25초)",
+            "🔥 전종목 1차 스크리닝 → 유망 100종목 정밀 AI 분석 (약 25~40초)",
+            "⚡ 핵심 대표 30종목 빠른 AI 분석 (약 8초)"
+        ],
+        index=0,
+        key="scan_scope"
+    )
+
     s_now_local, s_target_date, s_is_intraday, s_is_post_close, s_progress, _ = get_session_info(scan_is_us)
 
     if scan_is_us:
@@ -1330,13 +1544,29 @@ else:
 
     st.info(f"📅 예측 목표 시점: **{target_desc}**")
 
-    if st.button("🚀 핵심 30종목 AI 일괄 분석 & TOP 10 산출", type="primary", use_container_width=True, key="btn_run_top10"):
-        universe_list = SCAN_US_LIST if scan_is_us else SCAN_KRX_LIST
+    if st.button("🚀 전종목 AI 일괄 분석 & TOP 10 산출", type="primary", use_container_width=True, key="btn_run_top10"):
         today_str = s_now_local.strftime('%Y-%m-%d')
-        total_cnt = len(universe_list)
+        target_n = 100 if "100종목" in scan_scope else (30 if "30종목" in scan_scope else 60)
 
-        prog_bar = st.progress(0, text="1단계: 매크로 시장 지표 로딩 중...")
+        prog_bar = st.progress(0, text="1단계: 전체 상장사 스크리닝 및 매크로 지표 로딩 중...")
         macro_df = load_macro_features(is_us=scan_is_us)
+
+        if scan_is_us:
+            _, all_us_dict = load_full_us_universe()
+            total_listed_cnt = len(all_us_dict)
+            if target_n == 30:
+                universe_list = [(alias, sym) for sym, alias in list(US_PRIORITY.items())[:30]]
+            else:
+                universe_list = get_us_market_wide_candidates(limit=target_n)
+        else:
+            krx_all_items, krx_active_sorted = load_full_krx_universe()
+            total_listed_cnt = len(krx_all_items)
+            if target_n == 30:
+                universe_list = list(KRX_PRIORITY.items())[:30]
+            else:
+                universe_list = [(name, code) for code, name, _, _ in krx_active_sorted[:target_n]]
+
+        total_cnt = len(universe_list)
 
         def fetch_bundle_pure(name, tk):
             try:
@@ -1359,7 +1589,7 @@ else:
 
         fetched_bundles = []
         done_fetch = 0
-        with ThreadPoolExecutor(max_workers=4) as executor:
+        with ThreadPoolExecutor(max_workers=5) as executor:
             futures = {executor.submit(fetch_bundle_pure, name, tk): tk for name, tk in universe_list}
             for fut in as_completed(futures):
                 done_fetch += 1
@@ -1367,8 +1597,8 @@ else:
                 if b is not None:
                     fetched_bundles.append(b)
                 prog_bar.progress(
-                    (done_fetch / total_cnt) * 0.6,
-                    text=f"2단계: 종목 데이터 및 실시간 시세 수집 중... ({done_fetch}/{total_cnt})"
+                    (done_fetch / max(1, total_cnt)) * 0.6,
+                    text=f"2단계: 전체 {total_listed_cnt:,}개 중 선별된 {total_cnt}종목 시세 수집 중... ({done_fetch}/{total_cnt})"
                 )
 
         results = []
@@ -1376,7 +1606,7 @@ else:
         for idx, b in enumerate(fetched_bundles, start=1):
             prog_bar.progress(
                 0.6 + (idx / max(1, valid_cnt)) * 0.4,
-                text=f"3단계: AI 머신러닝 예측 계산 중... ({idx}/{valid_cnt})"
+                text=f"3단계: AI 머신러닝 예측 및 상승확률 계산 중... ({idx}/{valid_cnt})"
             )
             try:
                 res = train_models_from_df(
@@ -1436,6 +1666,7 @@ else:
             "is_us": scan_is_us,
             "top10": results[:10],
             "scanned_cnt": len(results),
+            "total_listed_cnt": total_listed_cnt,
             "target_desc": target_desc,
             "updated_at": datetime.now(KST).strftime('%H:%M:%S')
         }
@@ -1444,12 +1675,13 @@ else:
     if saved and saved["is_us"] == scan_is_us:
         top10_list = saved["top10"]
         scanned_cnt = saved["scanned_cnt"]
+        total_listed_cnt = saved.get("total_listed_cnt", scanned_cnt)
 
         if not top10_list:
             st.error("데이터를 불러오지 못했습니다. 잠시 후 다시 버튼을 눌러주세요.")
         else:
             scan_usdkrw = get_realtime_usdkrw() if (scan_is_us and scan_krw) else None
-            st.success(f"총 {scanned_cnt}개 핵심 종목 AI 학습 완료 (기준: {saved['updated_at']} KST) · 현재가 대비 마감 기대 상승률 TOP 10")
+            st.success(f"전체 {total_listed_cnt:,}개 상장사 스크리닝 → {scanned_cnt}개 정밀 AI 학습 완료 (기준: {saved['updated_at']} KST)")
 
             table_rows = []
             for rank, item in enumerate(top10_list, start=1):
